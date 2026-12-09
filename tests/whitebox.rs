@@ -1707,7 +1707,7 @@ fn wb_v02_authorized_keys_fsm_and_verify_port_args() {
     assert!(args.windows(2).any(|w| w == ["-i", "/id_new"]));
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn wb_linux_kernel_primitives() {
     use ssh_tx::sshd::{check_disk_space, validate_sshd_path_fs, TxLock};

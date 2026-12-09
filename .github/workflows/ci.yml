@@ -57,3 +57,13 @@ jobs:
 
       - name: Build release (ssh-tx.exe)
         run: cargo build --release --bin ssh-tx
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release (ssh-tx client)
+        run: cargo build --release --bin ssh-tx

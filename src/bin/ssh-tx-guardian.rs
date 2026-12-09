@@ -1,4 +1,4 @@
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod unix_guardian {
     use ssh_tx::engine::{GuardianEngine, SystemOps};
     use ssh_tx::protocol::{
@@ -215,7 +215,7 @@ mod unix_guardian {
 }
 
 fn main() {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let args: Vec<String> = std::env::args().collect();
         let code = match args.get(1).map(String::as_str) {
@@ -229,9 +229,9 @@ fn main() {
         std::process::exit(code);
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
-        eprintln!("ssh-tx-guardian only runs on Linux/Unix.");
+        eprintln!("ssh-tx-guardian only runs on Linux.");
         std::process::exit(1);
     }
 }
