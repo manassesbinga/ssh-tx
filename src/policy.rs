@@ -1,0 +1,335 @@
+use crate::protocol::ErrorCode;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+
+pub const SOCKET_PORT_DROPIN_LOGICAL: &str = "/etc/systemd/system/ssh.socket.d/99-ssh-tx-port.conf";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcStatInfo {
+    pub comm: String,
+    pub state: char,
+    pub ppid: i32,
+    pub starttime: u64,
+}
+
+/// Validates `/etc/ssh/sshd_config` and `/etc/ssh/sshd_config.d/<name>.conf` lexically.
+pub fn validate_sshd_path_lexical(path: &str) -> Result<(), ErrorCode> {
+    if path.as_bytes().contains(&0) {
+        return Err(ErrorCode::ProtocolInvalid);
+    }
+    if path.ends_with('/') || !path.starts_with('/') {
+        return Err(ErrorCode::PathForbidden);
+    }
+    if path.contains("..") || path.split('/').any(|seg| seg == ".") {
+        return Err(ErrorCode::PathForbidden);
+    }
+    if path == "/etc/ssh/sshd_config" {
+        return Ok(());
+    }
+    let prefix = "/etc/ssh/sshd_config.d/";
+    if let Some(name) = path.strip_prefix(prefix) {
+        if is_valid_conf_filename(name) {
+            return Ok(());
+        }
+    }
+    Err(ErrorCode::PathForbidden)
+}
+
+fn is_valid_conf_filename(name: &str) -> bool {
+    if name.contains('/') || !name.ends_with(".conf") {
+        return false;
+    }
+    let stem = &name[..name.len() - 5];
+    if stem.is_empty() || stem.len() > 64 {
+        return false;
+    }
+    let bytes = stem.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Extracts normalized `Port` directives from an sshd config snippet.
+pub fn extract_port_directives(content: &str) -> Vec<String> {
+    let mut ports = Vec::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (key, rest) = split_keyword_and_value(trimmed);
+        if key.eq_ignore_ascii_case("port") {
+            let without_comment = rest.split('#').next().unwrap_or("");
+            let val = without_comment
+                .trim()
+                .trim_matches(|c: char| c == '"' || c == '\'');
+            if !val.is_empty() {
+                ports.push(val.to_string());
+            }
+        }
+    }
+    ports
+}
+
+fn split_keyword_and_value(line: &str) -> (&str, &str) {
+    let mut split_idx = None;
+    for (i, ch) in line.char_indices() {
+        if ch.is_ascii_whitespace() || ch == '=' {
+            split_idx = Some(i);
+            break;
+        }
+    }
+    match split_idx {
+        Some(idx) => {
+            let key = &line[..idx];
+            let rest =
+                line[idx..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '=');
+            (key, rest)
+        }
+        None => (line, ""),
+    }
+}
+
+pub fn is_valid_posix_username(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if !matches!(bytes[0], b'a'..=b'z' | b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// Validates `/root/.ssh/authorized_keys` or `/home/<user>/.ssh/authorized_keys` lexically.
+pub fn validate_authorized_keys_path_lexical(path: &str) -> Result<String, ErrorCode> {
+    if path.as_bytes().contains(&0) {
+        return Err(ErrorCode::ProtocolInvalid);
+    }
+    if path.ends_with('/') || !path.starts_with('/') {
+        return Err(ErrorCode::PathForbidden);
+    }
+    if path.contains("..") || path.split('/').any(|seg| seg == ".") {
+        return Err(ErrorCode::PathForbidden);
+    }
+    if path == "/root/.ssh/authorized_keys" {
+        return Ok("root".to_string());
+    }
+    if let Some(rest) = path.strip_prefix("/home/") {
+        if let Some(user) = rest.strip_suffix("/.ssh/authorized_keys") {
+            if !user.contains('/') && is_valid_posix_username(user) {
+                return Ok(user.to_string());
+            }
+        }
+    }
+    Err(ErrorCode::PathForbidden)
+}
+
+fn is_supported_ssh_key_type(tok: &str) -> bool {
+    matches!(
+        tok,
+        "ssh-ed25519"
+            | "ssh-rsa"
+            | "ecdsa-sha2-nistp256"
+            | "ecdsa-sha2-nistp384"
+            | "ecdsa-sha2-nistp521"
+            | "sk-ssh-ed25519@openssh.com"
+            | "sk-ecdsa-sha2-nistp256@openssh.com"
+    )
+}
+
+/// Splits an `authorized_keys` line into tokens separated by unquoted ASCII whitespace.
+fn split_unquoted_tokens(line: &str) -> Result<Vec<(usize, &str)>, ErrorCode> {
+    let bytes = line.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut in_quotes = false;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && in_quotes && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_quotes = !in_quotes;
+                i += 1;
+                continue;
+            }
+            if !in_quotes && bytes[i].is_ascii_whitespace() {
+                break;
+            }
+            i += 1;
+        }
+        if in_quotes {
+            return Err(ErrorCode::ValidationFailed);
+        }
+        tokens.push((start, &line[start..i]));
+    }
+    Ok(tokens)
+}
+
+fn split_options_csv(options: &str) -> Vec<&str> {
+    let bytes = options.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && in_quotes && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+        } else if bytes[i] == b',' && !in_quotes {
+            out.push(options[start..i].trim());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start <= bytes.len() {
+        out.push(options[start..].trim());
+    }
+    out
+}
+
+/// Validates OpenSSH `authorized_keys` file content and returns the key count.
+pub fn validate_authorized_keys_content(
+    content: &str,
+    require_bridge_forced_command: bool,
+) -> Result<usize, ErrorCode> {
+    if content.as_bytes().contains(&0) {
+        return Err(ErrorCode::ValidationFailed);
+    }
+    let mut key_count = 0usize;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let tokens = split_unquoted_tokens(trimmed)?;
+        let Some((key_idx, _)) = tokens
+            .iter()
+            .enumerate()
+            .find(|(_, (_, tok))| is_supported_ssh_key_type(tok))
+        else {
+            return Err(ErrorCode::ValidationFailed);
+        };
+        if key_idx > 1 {
+            // Multiple whitespace-separated tokens before key type indicates malformed options.
+            return Err(ErrorCode::ValidationFailed);
+        }
+        let Some((_, b64_tok)) = tokens.get(key_idx + 1) else {
+            return Err(ErrorCode::ValidationFailed);
+        };
+        let decoded = BASE64
+            .decode(b64_tok.as_bytes())
+            .map_err(|_| ErrorCode::ValidationFailed)?;
+        if decoded.len() < 16 {
+            return Err(ErrorCode::ValidationFailed);
+        }
+        if require_bridge_forced_command {
+            if key_idx != 1 {
+                return Err(ErrorCode::ValidationFailed);
+            }
+            let opts = split_options_csv(tokens[0].1);
+            let has_restrict = opts.contains(&"restrict");
+            let has_cmd = opts.contains(&"command=\"/usr/local/bin/ssh-tx-bridge\"");
+            if !has_restrict || !has_cmd {
+                return Err(ErrorCode::ValidationFailed);
+            }
+        }
+        key_count += 1;
+    }
+    if key_count == 0 {
+        return Err(ErrorCode::ValidationFailed);
+    }
+    Ok(key_count)
+}
+
+/// Renders a systemd socket drop-in overriding `ListenStream` ports, or `None` for default `[22]`.
+pub fn render_socket_port_dropin(ports: &[u16]) -> Option<String> {
+    if ports.is_empty() || ports == [22] {
+        return None;
+    }
+    let mut out = String::from("# Managed by ssh-tx\n[Socket]\nListenStream=\n");
+    for p in ports {
+        out.push_str(&format!("ListenStream={p}\n"));
+    }
+    Some(out)
+}
+
+/// Parses `/proc/<pid>/stat` safely even when `comm` contains spaces or parentheses.
+pub fn parse_proc_stat(content: &str) -> Option<ProcStatInfo> {
+    let open = content.find('(')?;
+    let close = content.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = content[open + 1..close].to_string();
+    let after = content.get(close + 2..)?;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    // After `comm)`: field 0 is state (3), field 1 is ppid (4), field 19 is starttime (22).
+    if fields.len() <= 19 {
+        return None;
+    }
+    let state = fields[0].chars().next()?;
+    let ppid = fields[1].parse::<i32>().ok()?;
+    let starttime = fields[19].parse::<u64>().ok()?;
+    Some(ProcStatInfo {
+        comm,
+        state,
+        ppid,
+        starttime,
+    })
+}
+
+/// Parses TCP listening ports from `/proc/net/tcp` or `/proc/net/tcp6`.
+pub fn parse_proc_net_tcp_listening_ports(content: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 || cols[3] != "0A" {
+            continue;
+        }
+        if let Some((_, hex_port)) = cols[1].rsplit_once(':') {
+            if let Ok(port) = u16::from_str_radix(hex_port, 16) {
+                if !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    ports
+}
+
+/// Parses effective `port <n>` lines from `sshd -T` output (defaults to `[22]` if absent).
+pub fn parse_sshd_effective_ports(sshd_t_output: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for line in sshd_t_output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("port ") {
+            if let Ok(port) = rest.trim().parse::<u16>() {
+                if !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    if ports.is_empty() {
+        ports.push(22);
+    }
+    ports
+}

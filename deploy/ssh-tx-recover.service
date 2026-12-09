@@ -1,0 +1,13 @@
+[Unit]
+Description=ssh-tx Boot Recovery
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target ssh.socket ssh.service sshd.service ssh-tx-guardian.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ssh-tx-guardian --recover-on-boot
+TimeoutStartSec=30
+
+[Install]
+WantedBy=sysinit.target

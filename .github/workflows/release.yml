@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            kind: linux-server
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            kind: linux-server
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            kind: windows-client
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            kind: unix-client
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build Linux server and client binaries
+        if: matrix.kind == 'linux-server'
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package Linux archive
+        if: matrix.kind == 'linux-server'
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          STAGE="dist/ssh-tx-${TAG}-${{ matrix.target }}"
+          mkdir -p "${STAGE}/deploy"
+          cp "target/${{ matrix.target }}/release/ssh-tx" "${STAGE}/"
+          cp "target/${{ matrix.target }}/release/ssh-tx-bridge" "${STAGE}/"
+          cp "target/${{ matrix.target }}/release/ssh-tx-guardian" "${STAGE}/"
+          cp deploy/* "${STAGE}/deploy/"
+          cp README.md LICENSE "${STAGE}/"
+          tar -C dist -czf "ssh-tx-${TAG}-${{ matrix.target }}.tar.gz" "ssh-tx-${TAG}-${{ matrix.target }}"
+
+      - name: Build Windows client binary
+        if: matrix.kind == 'windows-client'
+        run: cargo build --release --bin ssh-tx --target ${{ matrix.target }}
+
+      - name: Package Windows archive
+        if: matrix.kind == 'windows-client'
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $stage = "dist/ssh-tx-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/ssh-tx.exe" "$stage/"
+          Copy-Item README.md, LICENSE "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "ssh-tx-$tag-${{ matrix.target }}.zip"
+
+      - name: Build macOS client binary
+        if: matrix.kind == 'unix-client'
+        run: cargo build --release --bin ssh-tx --target ${{ matrix.target }}
+
+      - name: Package macOS archive
+        if: matrix.kind == 'unix-client'
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          STAGE="dist/ssh-tx-${TAG}-${{ matrix.target }}"
+          mkdir -p "${STAGE}"
+          cp "target/${{ matrix.target }}/release/ssh-tx" "${STAGE}/"
+          cp README.md LICENSE "${STAGE}/"
+          tar -C dist -czf "ssh-tx-${TAG}-${{ matrix.target }}.tar.gz" "ssh-tx-${TAG}-${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            ssh-tx-*.tar.gz
+            ssh-tx-*.zip
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

@@ -1,0 +1,22 @@
+[Unit]
+Description=ssh-tx Transactional Guardian
+After=local-fs.target ssh-tx-recover.service
+Requires=ssh-tx-recover.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ssh-tx-guardian --serve
+Restart=on-failure
+RestartSec=2
+MemoryMax=32M
+TasksMax=16
+LimitNOFILE=256
+RuntimeDirectory=ssh-tx
+RuntimeDirectoryMode=0710
+PrivateTmp=yes
+ProtectHome=no
+ProtectSystem=strict
+ReadWritePaths=/etc/ssh /var/lib/ssh-tx /etc/systemd/system/ssh.socket.d /home /root
+
+[Install]
+WantedBy=multi-user.target

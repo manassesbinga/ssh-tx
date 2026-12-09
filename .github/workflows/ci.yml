@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify LF line endings on scripts and systemd units
+        run: |
+          for f in deploy/install-server.sh deploy/ssh-tx-guardian.service deploy/ssh-tx-recover.service tests/vm_suite.sh; do
+            if grep -q $'\r' "$f"; then
+              echo "CRLF detected in $f" >&2
+              exit 1
+            fi
+          done
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-unknown-linux-musl
+
+      - name: Run tests
+        run: cargo test --all-targets
+
+      - name: Clippy (host gnu)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Clippy (static musl)
+        run: cargo clippy --target x86_64-unknown-linux-musl --all-targets -- -D warnings
+
+      - name: Build release (static musl)
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run tests
+        run: cargo test --all-targets
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release (ssh-tx.exe)
+        run: cargo build --release --bin ssh-tx
