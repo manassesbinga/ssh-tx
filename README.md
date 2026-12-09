@@ -195,4 +195,5 @@ If an AI agent hallucinates a silent lockout directive (e.g., `PubkeyAuthenticat
 - [STATE_MACHINE.md](STATE_MACHINE.md) — 10-state server FSM, snapshot layout, and early-boot recovery
 - [TEST_PLAN.md](TEST_PLAN.md) — Acceptance test matrix (`T01`–`T16`)
 - [SECURITY.md](SECURITY.md) — Security model and vulnerability reporting
+- [ROADMAP.md](ROADMAP.md) — Planned releases (v0.3: transactional nftables/ufw firewall changes)
 - [LICENSE](LICENSE) — MIT License
