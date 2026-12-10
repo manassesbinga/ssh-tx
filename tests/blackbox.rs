@@ -401,7 +401,22 @@ fn bb_09_and_bb_10_mcp_stdio_and_cli_measurements() {
         &mut reader,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
     );
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 3);
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "ssh_tx_inspect",
+            "ssh_tx_apply_firewall",
+            "ssh_tx_audit",
+            "ssh_tx_apply_sshd",
+            "ssh_tx_apply_authorized_keys"
+        ]
+    );
 
     assert_eq!(
         mcp_rpc(&mut stdin, &mut reader, "not json")["error"]["code"],

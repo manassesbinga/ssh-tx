@@ -1,6 +1,6 @@
-# PROTOCOL.md — Especificação Normativa do Protocolo `ssh-tx` (v0.2)
+# PROTOCOL.md — Especificação Normativa do Protocolo `ssh-tx` (v0.4)
 
-**Stack:** Rust Minimalista (sem `tokio` no servidor) · **Escopo v0.2:** recursos `sshd` (`/etc/ssh/sshd_config`, `/etc/ssh/sshd_config.d/*.conf`, drop-in gerido `ssh.socket.d/99-ssh-tx-port.conf`) e `authorized_keys` (`/root/.ssh/authorized_keys`, `/home/<user>/.ssh/authorized_keys`)
+**Stack:** Rust Minimalista (sem `tokio` no servidor) · **Escopo v0.4:** recursos `firewall` (nftables / ufw / firewalld, ver §5.3), `sshd` (`/etc/ssh/sshd_config`, `/etc/ssh/sshd_config.d/*.conf`, drop-in gerido `ssh.socket.d/99-ssh-tx-port.conf`) e `authorized_keys` (`/root/.ssh/authorized_keys`, `/home/<user>/.ssh/authorized_keys`)
 
 Este documento define o contrato fechado de transporte, autenticação, validação de fronteira, envelope JSON e ferramentas MCP do `ssh-tx`. Qualquer comportamento não explicitamente permitido por esta especificação deve falhar de forma fechada (*fail-closed*).
 
@@ -183,7 +183,9 @@ Não adquire lock mutável e não altera o disco.
   - `action`: `"write" | "delete"`.
   - `content_base64`: obrigatório e não vazio quando `action == "write"` (máximo 32 KiB descodificados); proibido/omitido quando `action == "delete"`.
   - `expected_sha256`: `sha256` (64 hex) do ficheiro atual **ou** `null` se o ficheiro não existir antes da mutação.
-- `reload_service`: booleano (`true` obrigatório para `resource == "sshd"`; opcional/`false` para `resource == "authorized_keys"`).
+- `reload_service`: booleano (`true` obrigatório para `resource == "sshd"` e `resource == "firewall"`; opcional/`false` para `resource == "authorized_keys"`).
+- `dry_run` *(v0.3, opcional, default `false`)*: se `true`, o guardian valida caminhos, `expected_sha256`, sintaxe numa cópia em `/var/lib/ssh-tx/dryrun/<tx_id>` (`sshd -t -f` / `nft -c -f`), corre o lint de bloqueio e devolve um diff. **Nada é alterado**, nenhum lock é mantido e não há `commit_token`. Resposta: `data = { dry_run, resource, backend, would_apply, files: [{path, action, current_sha256, new_sha256, changed, diff}], checks: [{name, status: pass|fail|skip, detail}], warnings, note }`. Se uma verificação falhar, `ok == false` com o mesmo `data`.
+- `initiator` *(v0.3, opcional)*: `[a-z0-9._-]{1,32}`, registado no log de auditoria (o cliente envia `cli` ou `mcp`).
 - Para `resource == "authorized_keys"`, apenas `action == "write"` é aceite (`delete` devolve `PROTOCOL_INVALID`).
 
 **Pedido:**
@@ -314,9 +316,19 @@ Não adquire lock mutável e não altera o disco.
 }
 ```
 
+### 4.8. Operação `audit` (v0.3, Read-Only)
+
+Devolve os últimos `limit` registos (`1..=50`, default `20`) de `/var/lib/ssh-tx/audit.jsonl` (JSONL, `0600`, rodado para `audit.jsonl.1` aos 5 MiB). Registos que não caibam em `65536` bytes de resposta são descartados (os mais antigos primeiro).
+
+```json
+{ "version": 1, "op": "audit", "limit": 20 }
+```
+
+Cada registo: `{ ts_unix_ms, event, tx_id?, resource?, paths[], dry_run, initiator?, peer?, ok, state, error_code? }`. Eventos: `apply`, `commit`, `rollback`, `watchdog_rollback`, `startup_recovery_rollback`, `boot_recovery_rollback`, `manual_recovery`, `manual_recovery_forced`.
+
 ---
 
-## 5. Regras Estritas dos Recursos (`sshd` e `authorized_keys` — v0.2)
+## 5. Regras Estritas dos Recursos
 
 ### 5.1. Recurso `sshd`
 1. **Whitelist exata de caminhos:**
@@ -333,6 +345,19 @@ Não adquire lock mutável e não altera o disco.
 1. **Whitelist exata de caminhos:** `/root/.ssh/authorized_keys` ou `/home/<user>/.ssh/authorized_keys` para um utilizador POSIX existente no sistema (`getpwnam`).
 2. **Validação sintática & política `sshtx`:** cada linha de chave tem de conter tipo OpenSSH suportado (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256/384/521`, `sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`), chave base64 válida (`>= 16` bytes descodificados) e pelo menos 1 chave ativa. Para `/home/sshtx/.ssh/authorized_keys`, **todas** as chaves têm de declarar `restrict` e `command="/usr/local/bin/ssh-tx-bridge"`.
 3. **Permissões e cadeia `.ssh`:** rejeita `.ssh` com escrita de grupo/outros (`mode & 0o022 != 0`), cria `.ssh` com `0700` e escreve `authorized_keys` com `0600` e dono `<uid>:<gid>` do utilizador alvo.
+
+### 5.3. Recurso `firewall` (v0.3)
+1. **Whitelist por backend** (todas as alterações de uma transação têm de pertencer ao mesmo backend, senão `PROTOCOL_INVALID`):
+   - **nftables:** `/etc/nftables.conf`, `/etc/nftables.d/<nome>.nft`.
+   - **ufw:** `/etc/ufw/{user,user6,before,before6,after,after6}.rules`.
+   - **firewalld:** `/etc/firewalld/firewalld.conf`, `/etc/firewalld/zones/<nome>.xml`.
+2. **Conflito de backends:** nftables com ufw ou firewalld ativo, ufw com firewalld ativo, ou firewalld parado ⇒ `FIREWALL_BACKEND_CONFLICT` antes de qualquer escrita.
+3. **Snapshot do estado em memória:** no nftables, `nft list ruleset` é guardado em `tx/<tx_id>/runtime.fw`; o rollback restaura os ficheiros e carrega `flush ruleset` + snapshot com `nft -f -`.
+4. **Validação e aplicação:** nftables `nft -c -f` e `nft -f`; ufw `ufw reload` (só se ativo); firewalld `firewall-cmd --check-config` e `--reload`. Falha de validação ⇒ `VALIDATION_FAILED`; falha ao carregar ⇒ `HEALTHCHECK_FAILED`; ambos com rollback imediato.
+5. **Inspeção:** `inspect` com `resource: "firewall"` devolve `backend` (`nftables` | `ufw` | `firewalld`) detetado no host; `target_user` é proibido.
+
+### 5.4. SELinux (v0.4)
+Em hosts com SELinux, cada ficheiro escrito ou restaurado passa por `restorecon`. Se o reload do sshd falhar com SELinux em modo *enforcing*, a mensagem de erro sugere `semanage port -a -t ssh_port_t -p tcp <porta>`.
 
 ---
 
@@ -364,16 +389,17 @@ Não adquire lock mutável e não altera o disco.
 | `TX_NOT_PENDING` | `commit` ou `rollback` recebido quando a transação já não está em `PENDING_COMMIT`. |
 | `RECOVERY_REQUIRED` | Sistema bloqueado após `ROLLBACK_FAILED`; exige inspeção/intervenção manual. |
 | `HOST_KEY_MISMATCH` | Chave ou algoritmo do servidor SSH divergiu do `known_hosts` pinado. |
+| `FIREWALL_BACKEND_CONFLICT` | *(v0.3)* Outro gestor de firewall está ativo e controla o mesmo ruleset (ver §5.3). |
 | `SOCKET_ACTIVATED_PORT_UNSUPPORTED` | Código legado reservado no schema (v1); na v0.2 alterações de `Port` em `ssh.socket` usam drop-in gerido. |
 
 ---
 
 ## 7. Contrato do Adaptador MCP Local (`ssh-tx`)
 
-O servidor MCP (`stdio`) expõe **3 ferramentas** (aceita linhas UTF-8 com ou sem BOM `\uFEFF`):
+O servidor MCP (`stdio`) expõe **5 ferramentas** (aceita linhas UTF-8 com ou sem BOM `\uFEFF`):
 
 1. **`ssh_tx_inspect`** *(read-only)*
-   - **Input:** `{ "host": "<alias>", "resource": "sshd" | "authorized_keys", "target_user": "<opcional>" }`
+   - **Input:** `{ "host": "<alias>", "resource": "sshd" | "authorized_keys" | "firewall", "target_user": "<opcional>" }`
    - **Ação:** executa `inspect` no servidor e devolve estado atual, `effective_ports` (em `sshd`), `config_valid`, modos e SHA-256.
 2. **`ssh_tx_apply_sshd`** *(transação protegida)*
    - **Input:** `{ "host": "<alias>", "changes": [...], "timeout_seconds": 45, "verify_port": <opcional 1..65535> }`
@@ -381,3 +407,9 @@ O servidor MCP (`stdio`) expõe **3 ferramentas** (aceita linhas UTF-8 com ou se
 3. **`ssh_tx_apply_authorized_keys`** *(transação protegida)*
    - **Input:** `{ "host": "<alias>", "changes": [{ "path": "...", "action": "write", "content_base64": "...", "expected_sha256": ... }], "timeout_seconds": 45, "verify_identity": "<opcional>" }`
    - **Ação atómica:** valida sintaxe OpenSSH (e `restrict,command=...` em `sshtx`), aplica com `0600` + `uid:gid` e valida Canário (opcionalmente com a nova identidade `verify_identity`).
+4. **`ssh_tx_apply_firewall`** *(v0.3, transação protegida)*
+   - **Input:** `{ "host": "<alias>", "changes": [...], "timeout_seconds": 45 }` com caminhos de §5.3.
+5. **`ssh_tx_audit`** *(v0.3, read-only)*
+   - **Input:** `{ "host": "<alias>", "limit": <1..50, default 20> }`.
+
+**Comum às ferramentas `apply` (v0.3):** argumentos desconhecidos são rejeitados; `dry_run: true` devolve o relatório de §4.4 em `data` sem alterar nada; `wait_for_rollback: true`, se o Canário falhar, consulta `status` a cada 3 s até o watchdog resolver (máx. `timeout_seconds + 45` s) e devolve `data.watchdog = { final_state, waited_seconds }`. Todas enviam `initiator: "mcp"`. A ordem em `tools/list` é: `ssh_tx_inspect`, `ssh_tx_apply_firewall`, `ssh_tx_audit`, `ssh_tx_apply_sshd`, `ssh_tx_apply_authorized_keys`.

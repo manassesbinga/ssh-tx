@@ -271,6 +271,343 @@ pub fn render_socket_port_dropin(ports: &[u16]) -> Option<String> {
     Some(out)
 }
 
+// ---------------------------------------------------------------------------
+// Firewall resource (v0.3+)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirewallBackend {
+    Nftables,
+    Ufw,
+    Firewalld,
+}
+
+impl FirewallBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nftables => "nftables",
+            Self::Ufw => "ufw",
+            Self::Firewalld => "firewalld",
+        }
+    }
+
+    pub fn service_unit(self) -> &'static str {
+        match self {
+            Self::Nftables => "nftables.service",
+            Self::Ufw => "ufw.service",
+            Self::Firewalld => "firewalld.service",
+        }
+    }
+
+    /// Logical paths of the fixed (non drop-in) files managed for this backend.
+    pub fn fixed_paths(self) -> &'static [&'static str] {
+        match self {
+            Self::Nftables => &[NFT_MAIN_CONF],
+            Self::Ufw => UFW_RULE_FILES,
+            Self::Firewalld => &[FIREWALLD_MAIN_CONF],
+        }
+    }
+
+    /// Directory holding managed drop-ins for this backend, with the required extension.
+    pub fn dropin_dir(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Nftables => Some((NFT_DROPIN_DIR, ".nft")),
+            Self::Ufw => None,
+            Self::Firewalld => Some((FIREWALLD_ZONES_DIR, ".xml")),
+        }
+    }
+}
+
+pub const NFT_MAIN_CONF: &str = "/etc/nftables.conf";
+pub const NFT_DROPIN_DIR: &str = "/etc/nftables.d";
+pub const FIREWALLD_MAIN_CONF: &str = "/etc/firewalld/firewalld.conf";
+pub const FIREWALLD_ZONES_DIR: &str = "/etc/firewalld/zones";
+pub const UFW_RULE_FILES: &[&str] = &[
+    "/etc/ufw/user.rules",
+    "/etc/ufw/user6.rules",
+    "/etc/ufw/before.rules",
+    "/etc/ufw/before6.rules",
+    "/etc/ufw/after.rules",
+    "/etc/ufw/after6.rules",
+];
+
+fn is_valid_dropin_filename(name: &str, ext: &str) -> bool {
+    if name.contains('/') || !name.ends_with(ext) {
+        return false;
+    }
+    let stem = &name[..name.len() - ext.len()];
+    if stem.is_empty() || stem.len() > 64 {
+        return false;
+    }
+    let bytes = stem.as_bytes();
+    bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates a firewall logical path and returns the backend that owns it.
+///
+/// Accepted:
+/// - nftables: `/etc/nftables.conf`, `/etc/nftables.d/<stem>.nft`
+/// - ufw: `/etc/ufw/{user,user6,before,before6,after,after6}.rules`
+/// - firewalld: `/etc/firewalld/firewalld.conf`, `/etc/firewalld/zones/<stem>.xml`
+pub fn validate_firewall_path_lexical(path: &str) -> Result<FirewallBackend, ErrorCode> {
+    if path.as_bytes().contains(&0) {
+        return Err(ErrorCode::ProtocolInvalid);
+    }
+    if path.ends_with('/') || !path.starts_with('/') {
+        return Err(ErrorCode::PathForbidden);
+    }
+    if path.contains("..") || path.split('/').any(|seg| seg == ".") {
+        return Err(ErrorCode::PathForbidden);
+    }
+    for backend in [
+        FirewallBackend::Nftables,
+        FirewallBackend::Ufw,
+        FirewallBackend::Firewalld,
+    ] {
+        if backend.fixed_paths().contains(&path) {
+            return Ok(backend);
+        }
+        if let Some((dir, ext)) = backend.dropin_dir() {
+            if let Some(name) = path
+                .strip_prefix(dir)
+                .and_then(|rest| rest.strip_prefix('/'))
+            {
+                if is_valid_dropin_filename(name, ext) {
+                    return Ok(backend);
+                }
+            }
+        }
+    }
+    Err(ErrorCode::PathForbidden)
+}
+
+/// Rewrites absolute include-directory references (`from`) to a staging directory (`to`).
+/// Used by `--dry-run` to validate a staged copy without touching live files.
+pub fn rewrite_include_dir(content: &str, from: &str, to: &str) -> String {
+    content.replace(from, to)
+}
+
+// ---------------------------------------------------------------------------
+// Lockout lint (static, advisory): flags directives that commonly sever SSH.
+// ---------------------------------------------------------------------------
+
+/// Returns human-readable warnings for sshd directives that frequently cause lockouts.
+pub fn lint_sshd_content(content: &str, bridge_user: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut in_match = false;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, rest) = split_keyword_and_value(line);
+        let value = rest.split('#').next().unwrap_or("").trim();
+        let key_l = key.to_ascii_lowercase();
+        let val_l = value.to_ascii_lowercase();
+        let scope = if in_match {
+            " (inside Match block)"
+        } else {
+            ""
+        };
+        match key_l.as_str() {
+            "match" => in_match = true,
+            "pubkeyauthentication" if val_l == "no" => warnings.push(format!(
+                "PubkeyAuthentication no{scope}: key-based logins (including ssh-tx) will be refused."
+            )),
+            "permitrootlogin" if val_l == "no" => warnings.push(format!(
+                "PermitRootLogin no{scope}: make sure you have a non-root admin account before committing."
+            )),
+            "denyusers" if value.split_whitespace().any(|u| u == bridge_user || u == "*") => {
+                warnings.push(format!(
+                    "DenyUsers{scope} matches '{bridge_user}': the ssh-tx Canary cannot log in."
+                ))
+            }
+            "allowusers" if !value.split_whitespace().any(|u| u == bridge_user || u == "*") => {
+                warnings.push(format!(
+                    "AllowUsers{scope} does not include '{bridge_user}': the ssh-tx Canary cannot log in."
+                ))
+            }
+            "authorizedkeysfile"
+                if !val_l.contains("authorized_keys") && val_l != "none" =>
+            {
+                warnings.push(format!(
+                    "AuthorizedKeysFile{scope} no longer points at authorized_keys: existing keys may stop working."
+                ))
+            }
+            "authorizedkeysfile" if val_l == "none" => warnings.push(format!(
+                "AuthorizedKeysFile none{scope}: all authorized_keys files are ignored."
+            )),
+            "authenticationmethods" if !val_l.contains("publickey") && val_l != "any" => {
+                warnings.push(format!(
+                    "AuthenticationMethods{scope} does not allow publickey: key-only clients are locked out."
+                ))
+            }
+            "authenticationmethods" if val_l.contains("publickey,") => warnings.push(format!(
+                "AuthenticationMethods{scope} chains publickey with another method: batch (key-only) logins will fail."
+            )),
+            "port" => warnings.push(format!(
+                "Port {value}{scope}: pass --verify-port {value} so the Canary checks the new port."
+            )),
+            "listenaddress" => warnings.push(format!(
+                "ListenAddress {value}{scope}: sshd will stop listening on other addresses."
+            )),
+            "maxstartups" if val_l.starts_with('0') => warnings.push(format!(
+                "MaxStartups {value}{scope}: new connections may be refused."
+            )),
+            _ => {}
+        }
+    }
+    warnings
+}
+
+/// Returns advisory warnings for nftables content that drops traffic without an SSH accept.
+pub fn lint_nft_content(content: &str, ssh_ports: &[u16]) -> Vec<String> {
+    let lower = content.to_ascii_lowercase();
+    let mut warnings = Vec::new();
+    let drops_by_default = lower.contains("policy drop") || lower.contains("policy reject");
+    let mentions_ssh = lower.contains("dport ssh")
+        || lower.contains("dport { ssh")
+        || ssh_ports.iter().any(|p| {
+            lower.contains(&format!("dport {p}"))
+                || lower.contains(&format!("{{ {p},"))
+                || lower.contains(&format!(", {p} }}"))
+                || lower.contains(&format!(", {p},"))
+                || lower.contains(&format!("{{ {p} }}"))
+        });
+    if drops_by_default && !mentions_ssh {
+        warnings.push(format!(
+            "Default drop/reject policy without an explicit accept for SSH port(s) {ssh_ports:?}: this will likely lock you out (the watchdog will roll it back)."
+        ));
+    }
+    for p in ssh_ports {
+        for pat in [
+            format!("dport {p} drop"),
+            format!("dport {p} reject"),
+            format!("dport {p} counter drop"),
+        ] {
+            if lower.contains(&pat) {
+                warnings.push(format!(
+                    "Rule '{pat}' blocks the SSH port: the Canary will fail and the change will roll back."
+                ));
+            }
+        }
+    }
+    if lower.contains("flush ruleset") {
+        warnings.push(
+            "'flush ruleset' replaces every table, including ones created by Docker, fail2ban or libvirt."
+                .to_string(),
+        );
+    }
+    warnings
+}
+
+/// Returns advisory warnings for ufw rule files that deny SSH.
+pub fn lint_ufw_content(content: &str, ssh_ports: &[u16]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for p in ssh_ports {
+        for pat in [
+            format!("--dport {p} -j DROP"),
+            format!("--dport {p} -j REJECT"),
+            format!("--dport {p} -j ufw-user-limit"),
+        ] {
+            if content.contains(&pat) {
+                warnings.push(format!(
+                    "ufw rule '{pat}' affects the SSH port: verify the Canary can still connect."
+                ));
+            }
+        }
+    }
+    warnings
+}
+
+// ---------------------------------------------------------------------------
+// Minimal line diff (LCS) for dry-run previews.
+// ---------------------------------------------------------------------------
+
+/// Produces a compact unified-style diff (`-`/`+`/` ` prefixed lines, 2 lines of context).
+/// Output is truncated to `max_bytes` with a trailing marker.
+pub fn line_diff(old: &str, new: &str, max_bytes: usize) -> String {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    // Guard against pathological sizes (content is capped at 32 KiB by protocol anyway).
+    if a.len().saturating_mul(b.len()) > 4_000_000 {
+        return format!("(diff omitted: {} -> {} lines)\n", a.len(), b.len());
+    }
+    let n = a.len();
+    let m = b.len();
+    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if a[i] == b[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    // Build edit script.
+    let mut ops: Vec<(char, &str)> = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            ops.push((' ', a[i]));
+            i += 1;
+            j += 1;
+        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+            ops.push(('-', a[i]));
+            i += 1;
+        } else {
+            ops.push(('+', b[j]));
+            j += 1;
+        }
+    }
+    while i < n {
+        ops.push(('-', a[i]));
+        i += 1;
+    }
+    while j < m {
+        ops.push(('+', b[j]));
+        j += 1;
+    }
+    // Keep only changed lines plus 2 lines of context.
+    const CTX: usize = 2;
+    let changed: Vec<bool> = ops.iter().map(|(c, _)| *c != ' ').collect();
+    let mut keep = vec![false; ops.len()];
+    for (idx, is_changed) in changed.iter().enumerate() {
+        if *is_changed {
+            let lo = idx.saturating_sub(CTX);
+            let hi = (idx + CTX).min(ops.len().saturating_sub(1));
+            for k in keep.iter_mut().take(hi + 1).skip(lo) {
+                *k = true;
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut last_kept: Option<usize> = None;
+    for (idx, (c, line)) in ops.iter().enumerate() {
+        if !keep[idx] {
+            continue;
+        }
+        if let Some(prev) = last_kept {
+            if idx > prev + 1 {
+                out.push_str("@@\n");
+            }
+        }
+        let piece = format!("{c}{line}\n");
+        if out.len() + piece.len() > max_bytes {
+            out.push_str("... (diff truncated)\n");
+            return out;
+        }
+        out.push_str(&piece);
+        last_kept = Some(idx);
+    }
+    out
+}
+
 /// Parses `/proc/<pid>/stat` safely even when `comm` contains spaces or parentheses.
 pub fn parse_proc_stat(content: &str) -> Option<ProcStatInfo> {
     let open = content.find('(')?;

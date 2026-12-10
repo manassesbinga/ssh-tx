@@ -32,7 +32,7 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -54,9 +54,18 @@ jobs:
           cp "target/${{ matrix.target }}/release/ssh-tx" "${STAGE}/"
           cp "target/${{ matrix.target }}/release/ssh-tx-bridge" "${STAGE}/"
           cp "target/${{ matrix.target }}/release/ssh-tx-guardian" "${STAGE}/"
-          cp deploy/* "${STAGE}/deploy/"
+          cp -r deploy/. "${STAGE}/deploy/"
           cp README.md LICENSE "${STAGE}/"
           tar -C dist -czf "ssh-tx-${TAG}-${{ matrix.target }}.tar.gz" "ssh-tx-${TAG}-${{ matrix.target }}"
+
+      - name: Build .deb and .rpm packages
+        if: matrix.kind == 'linux-server'
+        shell: bash
+        run: |
+          cargo install cargo-deb cargo-generate-rpm --locked
+          cargo deb --no-build --no-strip --target ${{ matrix.target }}
+          cargo generate-rpm --target ${{ matrix.target }}
+          cp target/${{ matrix.target }}/debian/*.deb target/${{ matrix.target }}/generate-rpm/*.rpm .
 
       - name: Build Windows client binary
         if: matrix.kind == 'windows-client'
@@ -87,18 +96,20 @@ jobs:
           cp README.md LICENSE "${STAGE}/"
           tar -C dist -czf "ssh-tx-${TAG}-${{ matrix.target }}.tar.gz" "ssh-tx-${TAG}-${{ matrix.target }}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: |
             ssh-tx-*.tar.gz
             ssh-tx-*.zip
+            *.deb
+            *.rpm
 
   publish:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -107,7 +118,7 @@ jobs:
         working-directory: artifacts
         run: sha256sum * > SHA256SUMS.txt
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*
           generate_release_notes: true

@@ -12,11 +12,11 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify LF line endings on scripts and systemd units
         run: |
-          for f in deploy/install-server.sh deploy/ssh-tx-guardian.service deploy/ssh-tx-recover.service tests/vm_suite.sh; do
+          for f in deploy/install-server.sh deploy/ssh-tx-guardian.service deploy/ssh-tx-recover.service deploy/pkg/setup-host.sh deploy/pkg/debian/* deploy/pkg/rpm/* demo/lab/*.sh tests/vm_suite.sh; do
             if grep -q $'\r' "$f"; then
               echo "CRLF detected in $f" >&2
               exit 1
@@ -43,7 +43,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -61,7 +61,7 @@ jobs:
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 

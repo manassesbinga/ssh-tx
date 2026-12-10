@@ -1,75 +1,105 @@
 # ssh-tx
 
-**Transactional `sshd` and `authorized_keys` manager with server-side watchdog auto-rollback, independent Canary SSH verification, and a native MCP server for AI agents and sysadmins.**
+**Change sshd and firewall rules over SSH without ever locking yourself out.**
+Every change is a transaction: the server applies it, a fresh *Canary* SSH login has to
+succeed, and if it doesn't, the server itself restores the previous state. It works the same
+whether the change comes from you, a script, or an AI agent (built-in MCP server).
 
-Editing OpenSSH server configuration or `authorized_keys` over SSH carries an asymmetric risk: a broken reload, a subtle `PubkeyAuthentication` / `AuthorizedKeysFile` / `DenyUsers` / `AuthenticationMethods` lockout, a `Port` mismatch under `ssh.socket`, or a botched key rotation can permanently sever your only administrative channel. `ssh-tx` turns every change into an explicit atomic transaction that automatically reverts unless a fresh Canary SSH connection proves login still works.
+![A firewall rule that blocks SSH is applied and the server rolls it back by itself](docs/videos/02-firewall-typo-en.gif)
+
+| Video | English | Português |
+| :--- | :--- | :--- |
+| One wrong sshd line | [MP4](docs/videos/01-ssh-lockout-en.mp4) · [GIF](docs/videos/01-ssh-lockout-en.gif) | [MP4](docs/videos/01-ssh-lockout-pt.mp4) · [GIF](docs/videos/01-ssh-lockout-pt.gif) |
+| Firewall typo: 22 instead of 23 | [MP4](docs/videos/02-firewall-typo-en.mp4) · [GIF](docs/videos/02-firewall-typo-en.gif) | [MP4](docs/videos/02-firewall-typo-pt.mp4) · [GIF](docs/videos/02-firewall-typo-pt.gif) |
+| An AI agent changing your firewall (scripted replay) | [MP4](docs/videos/03-ai-agent-en.mp4) · [GIF](docs/videos/03-ai-agent-en.gif) | [MP4](docs/videos/03-ai-agent-pt.mp4) · [GIF](docs/videos/03-ai-agent-pt.gif) |
+
+All videos are recorded on a real host with real commands ([how](demo/video/record.sh));
+narration scripts: [EN](docs/videos/SCRIPT-EN.md) · [PT](docs/videos/ROTEIRO-PT.md).
 
 ---
 
-## Architecture
+## What it protects
+
+| Resource | Files | Validated with | Applied with |
+| :--- | :--- | :--- | :--- |
+| `sshd` | `/etc/ssh/sshd_config`, `/etc/ssh/sshd_config.d/*.conf` | `sshd -t` | reload `ssh.service` / `sshd.service`, or `ssh.socket` drop-in for `Port` |
+| `authorized_keys` | `/root/.ssh/authorized_keys`, `/home/<user>/.ssh/authorized_keys` | OpenSSH key parsing | atomic write, Canary with the new key |
+| `firewall` (**v0.3**) | nftables: `/etc/nftables.conf`, `/etc/nftables.d/*.nft` | `nft -c -f` | `nft -f`; rollback restores files **and** the live ruleset |
+| | ufw: `/etc/ufw/{user,user6,before,before6,after,after6}.rules` | — | `ufw reload` |
+| | firewalld: `/etc/firewalld/firewalld.conf`, `/etc/firewalld/zones/*.xml` | `firewall-cmd --check-config` | `firewall-cmd --reload` |
+
+Two firewall managers fighting over the same ruleset is refused (`FIREWALL_BACKEND_CONFLICT`),
+e.g. editing `/etc/nftables.conf` while ufw or firewalld is active.
+
+## How a transaction works
+
+1. **Precondition**: you send the file's current sha256 (`null` for a new file); a concurrent edit makes the apply fail instead of being overwritten.
+2. **Snapshot**: the guardian stores the old files (and, for nftables, the live ruleset) with fsync.
+3. **Apply + validate**: write, run the validator, reload; any failure rolls back immediately.
+4. **Watchdog**: a `CLOCK_MONOTONIC` timer (15–120 s) is armed *on the server*.
+5. **Canary**: the client opens a **new** SSH connection. Only if it succeeds does it send `commit`.
+6. Otherwise the watchdog fires and the server restores the snapshot, even if the client crashed or the network died.
+
+Before any of that, **`--dry-run`** stages the change in a scratch directory, runs the validator
+against it, shows a diff and warns about classic lockouts (`PubkeyAuthentication no`,
+`AllowUsers` without `sshtx`, `tcp dport 22 drop`, a default-drop policy without an SSH accept,
+`flush ruleset` removing Docker/fail2ban tables...). Nothing on the host changes.
+
+Every apply, dry-run, commit, rollback and recovery is appended to a JSONL **audit log**
+(`/var/lib/ssh-tx/audit.jsonl`), readable remotely with `ssh-tx audit`.
 
 ```text
-+-----------------------------------+       SSH (BatchMode=yes, pinned known_hosts)
-|  ssh-tx CLI / AI MCP Client       | =============================================+
-|  (Windows / macOS / Linux)        |   1. inspect / apply (ForcedCommand JSON)    |
-+-----------------------------------+   2. Canary SSH check (fresh connection)     |
-                                        3. commit / rollback                       |
-                                                                                   v
-+----------------------------------------------------------------------------------+
-| Linux Target Host (systemd)                                                      |
-|                                                                                  |
-|  sshd ---> ForcedCommand: ssh-tx-bridge (unprivileged user `sshtx`)              |
-|                 |                                                                |
-|                 | /run/ssh-tx/guardian.sock (SO_PEERCRED auth)                   |
-|                 v                                                                |
-|            ssh-tx-guardian (root daemon)                                         |
-|              - Precondition check (SHA-256) + path/symlink validation            |
-|              - Atomic fsync snapshot to /var/lib/ssh-tx/tx/<tx_id>/              |
-|              - Apply changes + run `sshd -t` + reload & verify /proc/net/tcp{,6} |
-|              - Arm CLOCK_MONOTONIC watchdog (15-120s); auto-rollback on expiry   |
-|                                                                                  |
-|  ssh-tx-recover.service (Before=ssh.socket ssh.service)                          |
-|              - Early-boot crash recovery restores last pre-tx snapshot if dirty  |
-+----------------------------------------------------------------------------------+
+ ssh-tx CLI / MCP client ──SSH (pinned host key, BatchMode)──► sshd
+ (Linux / macOS / Windows)                                      │ ForcedCommand
+                                                                ▼
+                                          ssh-tx-bridge (unprivileged user sshtx)
+                                                                │ /run/ssh-tx/guardian.sock (SO_PEERCRED)
+                                                                ▼
+                                          ssh-tx-guardian (root): snapshot → apply → validate
+                                                                → watchdog → commit | rollback
+                                          ssh-tx-recover.service: restores a dirty snapshot at
+                                          boot, before ssh and the firewall start
 ```
-
-## Key Properties
-
-- **Minimal attack surface & footprint**: 6 direct dependencies (`serde`, `serde_json`, `sha2`, `base64`, `getrandom`, plus `libc` on Unix — 25 crates total in `Cargo.lock`), **zero async runtime / no `tokio`**.
-- **Static server binaries**: compiles cleanly to `x86_64-unknown-linux-musl` via `rust-lld` (`opt-level = "s"`, LTO, stripped).
-- **Socket & Service activation aware**: handles both Ubuntu 24.04+ `ssh.socket` (including transactional `/etc/systemd/system/ssh.socket.d/99-ssh-tx-port.conf` drop-ins for `Port` changes) and classic `ssh.service` (`SIGHUP` listener polling).
-- **Transactional key rotation**: manages `/root/.ssh/authorized_keys` and `/home/<user>/.ssh/authorized_keys` with OpenSSH key parsing, mandatory `restrict,command="/usr/local/bin/ssh-tx-bridge"` guard for `sshtx`, and Canary verification on the new key (`--verify-identity`).
-- **Fail-closed durability**: snapshot integrity corruption or unexpected crashes transition the daemon to `RECOVERY_REQUIRED`, halting further mutations until resolved.
 
 ---
 
-## Quick Start — Server Setup (Linux `systemd`)
+## Install the server
 
-Build static server binaries (or download a release archive):
+**Packages (v0.4)** — Debian/Ubuntu and RHEL/Fedora/Rocky/Alma, from the
+[releases page](https://github.com/manassesbinga/ssh-tx/releases):
+
+```bash
+sudo apt install ./ssh-tx_0.4.0-1_amd64.deb        # Debian / Ubuntu
+sudo dnf install ./ssh-tx-0.4.0-1.x86_64.rpm       # RHEL / Fedora / Rocky / Alma
+
+# Authorize the client key that will drive transactions:
+sudo ssh-tx-guardian --authorize-key /path/to/client_ed25519.pub
+```
+
+The package creates the `sshtx` user, `/var/lib/ssh-tx`, and enables `ssh-tx-recover.service`
+and `ssh-tx-guardian.service`. It never touches your sshd or firewall configuration.
+`apt remove` keeps the audit log; `apt purge` deletes it.
+
+**From source / tarball**:
 
 ```bash
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl
-```
-
-Install the unprivileged `sshtx` bridge user, binaries, `/var/lib/ssh-tx` state directory, and `systemd` units:
-
-```bash
 sudo ./deploy/install-server.sh target/x86_64-unknown-linux-musl/release /path/to/client_ed25519.pub
 ```
 
-`install-server.sh` configures:
-- `/usr/local/bin/ssh-tx-bridge` and `/usr/local/bin/ssh-tx-guardian`
-- `/home/sshtx/.ssh/authorized_keys` with `restrict,command="/usr/local/bin/ssh-tx-bridge"`
-- `/etc/systemd/system/ssh.socket.d` (`0755 root:root`) for managed `Port` drop-ins under socket activation
-- `ssh-tx-recover.service` (`enabled`, runs before `ssh.socket` / `ssh.service`)
-- `ssh-tx-guardian.service` (`enabled --now`, listening on `/run/ssh-tx/guardian.sock`)
+**Try it in a disposable lab** (VM or WSL distro you don't mind breaking):
 
----
+```bash
+sudo ./demo/lab/setup-lab.sh target/x86_64-unknown-linux-musl/release "$USER"
+sudo ./demo/lab/e2e.sh "$USER"            # sshd + nftables scenarios
+sudo ./demo/lab/e2e-backends.sh "$USER"   # ufw + firewalld scenarios (enables them temporarily)
+```
 
-## Quick Start — Client Config (`hosts.json`)
+### Client configuration
 
-By default, `ssh-tx` reads `SSH_TX_HOSTS_FILE`, or falls back to `~/.config/ssh-tx/hosts.json` (on Windows: `%USERPROFILE%\.config\ssh-tx\hosts.json`).
+`ssh-tx` reads `SSH_TX_HOSTS_FILE`, or `~/.config/ssh-tx/hosts.json`
+(`%USERPROFILE%\.config\ssh-tx\hosts.json` on Windows):
 
 ```json
 {
@@ -82,76 +112,61 @@ By default, `ssh-tx` reads `SSH_TX_HOSTS_FILE`, or falls back to `~/.config/ssh-
 }
 ```
 
-> Host key checking is strictly pinned (`BatchMode=yes`, `StrictHostKeyChecking=yes`). Pre-populate `known_hosts_file` with `ssh-keyscan -t ed25519 <host>`.
+Host keys are strictly pinned: fill `known_hosts_file` with `ssh-keyscan -t ed25519 <host>`
+and check the fingerprint.
 
 ---
 
-## CLI Usage
+## CLI
+
+Output is JSON by default (for scripts). Add `--format text` or set `SSH_TX_FORMAT=text` for
+the human-readable view shown in the videos.
 
 ```bash
-# Inspect current sshd files, SHA-256 hashes, modes, effective_ports, and activation mode
-ssh-tx inspect prod-eu
-
-# Inspect authorized_keys for a user
+ssh-tx inspect prod-eu                                   # sshd files, sha256, ports, activation
+ssh-tx inspect prod-eu --resource firewall               # detected backend + firewall files
 ssh-tx inspect prod-eu --resource authorized-keys --user sshtx
 
-# Apply a single config file with optimistic concurrency (--expected-sha256) and a 30s watchdog
-ssh-tx apply prod-eu \
-  --file /etc/ssh/sshd_config.d/99-hardening.conf \
-  --content-file ./99-hardening.conf \
-  --expected-sha256 null \
-  --timeout 30
+# Firewall: dry run first, then apply with a 30 s watchdog
+SHA=$(ssh-tx inspect prod-eu --resource firewall | jq -r '.data.files[] | select(.path=="/etc/nftables.conf") | .sha256')
+ssh-tx apply prod-eu --resource firewall --file /etc/nftables.conf \
+  --content-file ./nftables.conf --expected-sha256 "$SHA" --dry-run
+ssh-tx apply prod-eu --resource firewall --file /etc/nftables.conf \
+  --content-file ./nftables.conf --expected-sha256 "$SHA" --timeout 30
 
-# Change SSH Port (works on both ssh.socket via drop-in and ssh.service) with Canary on the new port
-ssh-tx apply prod-eu \
-  --file /etc/ssh/sshd_config.d/99-port.conf \
-  --content-file ./99-port.conf \
-  --expected-sha256 null \
-  --verify-port 2222 \
-  --timeout 30
+# sshd drop-in; --wait blocks until the watchdog has resolved a failed Canary
+ssh-tx apply prod-eu --file /etc/ssh/sshd_config.d/99-hardening.conf \
+  --content-file ./99-hardening.conf --expected-sha256 null --timeout 30 --wait
 
-# Rotate authorized_keys safely and verify login with the new identity key
-ssh-tx apply prod-eu \
-  --resource authorized-keys \
-  --file /home/sshtx/.ssh/authorized_keys \
-  --content-file ./sshtx_authorized_keys_v2 \
-  --expected-sha256 <current_sha256> \
-  --verify-identity ~/.ssh/sshtx_ed25519_v2 \
-  --timeout 30
+# Port change with the Canary on the new port
+ssh-tx apply prod-eu --file /etc/ssh/sshd_config.d/99-port.conf \
+  --content-file ./99-port.conf --expected-sha256 null --verify-port 2222
 
-# Delete a drop-in file transactionally (requires current SHA-256)
-ssh-tx apply prod-eu \
-  --file /etc/ssh/sshd_config.d/99-hardening.conf \
-  --delete \
-  --expected-sha256 <current_sha256> \
-  --timeout 30
+# Key rotation, verified with the new key
+ssh-tx apply prod-eu --resource authorized-keys --file /home/sshtx/.ssh/authorized_keys \
+  --content-file ./authorized_keys_v2 --expected-sha256 <sha> --verify-identity ~/.ssh/sshtx_v2
 
-# Apply up to 16 files atomically from a JSON array
-ssh-tx apply prod-eu --changes-json ./changes.json --timeout 45
-
-# Bypass hosts.json using direct SSH target flags
-ssh-tx inspect ignored \
-  --target sshtx@192.0.2.10 \
-  --port 22 \
-  --identity ~/.ssh/sshtx_ed25519 \
-  --known-hosts ~/.ssh/sshtx_known_hosts
-
-# Query or manually cancel a pending transaction
+ssh-tx apply prod-eu --file /etc/ssh/sshd_config.d/99-hardening.conf --delete --expected-sha256 <sha>
+ssh-tx apply prod-eu --changes-json ./changes.json       # up to 16 files atomically
+ssh-tx audit prod-eu --limit 20                          # who changed what, and what happened
 ssh-tx status prod-eu <tx_id>
 ssh-tx rollback prod-eu <tx_id> <commit_token>
 ```
 
----
+### If a rollback itself fails
 
-## AI Agent Integration (MCP Server)
-
-`ssh-tx` embeds a synchronous JSON-RPC 2.0 MCP server on `stdio`:
+The guardian goes fail-closed (`RECOVERY_REQUIRED`) and refuses new changes; inspect, status
+and audit still work. On the host:
 
 ```bash
-ssh-tx mcp --hosts-file /path/to/hosts.json
+sudo systemctl stop ssh-tx-guardian
+sudo ssh-tx-guardian --resolve-recovery     # restores the preserved snapshot and reloads
+sudo systemctl start ssh-tx-guardian
 ```
 
-Example MCP client configuration (`mcpServers`):
+---
+
+## AI agents (MCP)
 
 ```json
 {
@@ -164,36 +179,36 @@ Example MCP client configuration (`mcpServers`):
 }
 ```
 
-Exposed tools (strictly 3):
-1. `ssh_tx_inspect`: Read-only inspection of `/etc/ssh/sshd_config*` (`resource: "sshd"`) or `authorized_keys` (`resource: "authorized_keys"`, `target_user`).
-2. `ssh_tx_apply_sshd`: Transactional multi-file write/delete for `sshd` (`changes[]`, `timeout_seconds` 15–120, optional `verify_port`).
-3. `ssh_tx_apply_authorized_keys`: Transactional write for `authorized_keys` (`changes[]`, `timeout_seconds` 15–120, optional `verify_identity`).
-
-If an AI agent hallucinates a silent lockout directive (e.g., `PubkeyAuthentication no`, `DenyUsers sshtx`, `AuthorizedKeysFile /nonexistent/...`, `AuthenticationMethods publickey,password`), switches `Port` without reachable listener/verify port, or writes an unreachable SSH key, the fresh **Canary SSH session fails**, `commit` is never sent, the state reports `UNCERTAIN_PENDING_WATCHDOG`, and the server watchdog automatically restores the pre-transaction snapshot when the timeout expires.
-
----
-
-## Scope & Safety Limits (v0.2)
-
-| Constraint | Value / Behavior |
+| Tool | Purpose |
 | :--- | :--- |
-| **Writable paths (`sshd`)** | `/etc/ssh/sshd_config`, `/etc/ssh/sshd_config.d/<stem>.conf`, and managed `/etc/systemd/system/ssh.socket.d/99-ssh-tx-port.conf` |
-| **Writable paths (`authorized_keys`)** | `/root/.ssh/authorized_keys` and `/home/<user>/.ssh/authorized_keys` (existing POSIX user, write-only, forces `0600` + `uid:gid`) |
-| **Filename rules (`sshd_config.d`)** | `<stem>` starts with `[A-Za-z0-9]`, uses `[A-Za-z0-9._-]`, length `1..=64` |
-| **`sshtx` key guard** | `/home/sshtx/.ssh/authorized_keys` strictly requires `restrict` and `command="/usr/local/bin/ssh-tx-bridge"` on every key |
-| **Filesystem guards** | `O_NOFOLLOW`, rejects symlinks/FIFOs/subdirs, group/world-writable `.ssh`, and world-writable parents |
-| **Max changes / tx** | `1..=16` operations |
-| **Max decoded file size** | `32,768` bytes (`32 KiB`) per file |
-| **Watchdog timeout** | `15..=120` seconds (default `45s`, `CLOCK_MONOTONIC`) |
-| **`Port` directives** | Supported on both `ssh.socket` (managed systemd drop-in + `HostKeyAlias` Canary via `--verify-port`) and `ssh.service` |
+| `ssh_tx_inspect` | Read-only: `resource` = `sshd`, `authorized_keys` (+ `target_user`) or `firewall` |
+| `ssh_tx_apply_firewall` | Transactional nftables / ufw / firewalld change |
+| `ssh_tx_audit` | Last `limit` (1–50) audit records |
+| `ssh_tx_apply_sshd` | Transactional sshd change (optional `verify_port`) |
+| `ssh_tx_apply_authorized_keys` | Transactional key change (optional `verify_identity`) |
+
+Every apply tool takes `changes[]`, `timeout_seconds` (15–120), `dry_run` and
+`wait_for_rollback`. Applies from MCP are tagged `initiator: "mcp"` in the audit log, so you
+can tell agent changes from human ones. An agent can be wrong; it cannot lock you out.
 
 ---
 
-## Documentation & Specifications
+## Limits
 
-- [PROTOCOL.md](PROTOCOL.md) — Wire protocol v1, error codes, OpenSSH flags, and MCP schemas
-- [STATE_MACHINE.md](STATE_MACHINE.md) — 10-state server FSM, snapshot layout, and early-boot recovery
-- [TEST_PLAN.md](TEST_PLAN.md) — Acceptance test matrix (`T01`–`T16`)
-- [SECURITY.md](SECURITY.md) — Security model and vulnerability reporting
-- [ROADMAP.md](ROADMAP.md) — Planned releases (v0.3: transactional nftables/ufw firewall changes)
-- [LICENSE](LICENSE) — MIT License
+| Constraint | Value |
+| :--- | :--- |
+| Changes per transaction | 1–16 files, one resource type, one firewall backend |
+| File size | 32 KiB decoded |
+| Watchdog | 15–120 s (default 45 s) |
+| Filesystem guards | `O_NOFOLLOW`; symlinks, FIFOs, group/world-writable parents are refused |
+| `sshtx` key guard | every key needs `restrict,command="/usr/local/bin/ssh-tx-bridge"` |
+| Platforms (server) | Linux + systemd. Tested on Ubuntu 24.04 (sshd, nftables, ufw, firewalld). RHEL/Fedora (`sshd.service`, SELinux relabel, firewalld) is implemented but not yet tested on a real RHEL host. |
+| Platforms (client) | Linux, macOS, Windows |
+
+## Documentation
+
+- [PROTOCOL.md](PROTOCOL.md) — wire protocol, error codes, MCP schemas
+- [STATE_MACHINE.md](STATE_MACHINE.md) — server state machine, snapshots, boot recovery
+- [TEST_PLAN.md](TEST_PLAN.md) — test matrix
+- [SECURITY.md](SECURITY.md) — security model and reporting
+- [CHANGELOG.md](CHANGELOG.md) · [ROADMAP.md](ROADMAP.md) · [LICENSE](LICENSE) (MIT)

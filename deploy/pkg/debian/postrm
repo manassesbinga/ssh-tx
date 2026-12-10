@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+case "$1" in
+  remove)
+    [ -d /run/systemd/system ] && systemctl daemon-reload || true
+    ;;
+  purge)
+    # Transaction state and the audit log are removed only on purge.
+    rm -rf /var/lib/ssh-tx
+    [ -d /run/systemd/system ] && systemctl daemon-reload || true
+    ;;
+esac
+exit 0

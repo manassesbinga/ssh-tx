@@ -1,4 +1,6 @@
 pub mod engine;
+#[cfg(target_os = "linux")]
+pub mod firewall;
 pub mod mcp;
 pub mod policy;
 pub mod protocol;

@@ -1,8 +1,10 @@
 use crate::protocol::{
-    Change, Resource, DEFAULT_TIMEOUT_SECONDS, MAX_CHANGES, MAX_TIMEOUT_SECONDS,
-    MIN_TIMEOUT_SECONDS,
+    Change, Resource, DEFAULT_AUDIT_LIMIT, DEFAULT_TIMEOUT_SECONDS, MAX_AUDIT_LIMIT, MAX_CHANGES,
+    MAX_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS,
 };
-use crate::ssh_client::{apply_transaction, inspect_resource, CanaryOverrides, HostProfile};
+use crate::ssh_client::{
+    apply_transaction_with, audit_log, inspect_resource, ApplyOptions, CanaryOverrides, HostProfile,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -107,19 +109,65 @@ pub fn handle_mcp_line(line: &str, hosts: &HashMap<String, HostProfile>) -> Opti
 }
 
 fn tools_list_payload() -> Value {
+    let dry_run = json!({ "type": "boolean", "default": false, "description": "Validate only (paths, sha256 preconditions, staged syntax check, lockout lint, diff). Nothing is changed. Recommended before every real apply." });
+    let wait = json!({ "type": "boolean", "default": false, "description": "If the Canary fails, keep polling until the server watchdog has rolled back, and report the final state (blocks up to timeout_seconds + 45s)." });
     json!({
         "tools": [
             {
                 "name": "ssh_tx_inspect",
-                "description": "Inspect sshd configuration (/etc/ssh/sshd_config*) or authorized_keys on a protected Linux host (read-only).",
+                "description": "Inspect sshd configuration (/etc/ssh/sshd_config*), authorized_keys, or the firewall configuration (nftables / ufw / firewalld) on a protected Linux host (read-only). Returns file paths with sha256 values to use as expected_sha256.",
                 "inputSchema": {
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["host"],
                     "properties": {
                         "host": { "type": "string", "description": "Configured host alias in hosts.json" },
-                        "resource": { "type": "string", "enum": ["sshd", "authorized_keys"], "default": "sshd" },
+                        "resource": { "type": "string", "enum": ["sshd", "authorized_keys", "firewall"], "default": "sshd" },
                         "target_user": { "type": "string", "description": "Target Linux username when resource is authorized_keys" }
+                    }
+                }
+            },
+            {
+                "name": "ssh_tx_apply_firewall",
+                "description": "Apply transactional firewall changes with snapshot of files AND live ruleset, server-side watchdog auto-rollback, and Canary SSH verification. Paths: /etc/nftables.conf, /etc/nftables.d/<name>.nft (nftables); /etc/ufw/{user,user6,before,before6,after,after6}.rules (ufw); /etc/firewalld/firewalld.conf, /etc/firewalld/zones/<name>.xml (firewalld). One backend per transaction. If the new rules block SSH, the commit never arrives and the server restores the previous ruleset automatically.",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["host", "changes"],
+                    "properties": {
+                        "host": { "type": "string", "description": "Configured host alias in hosts.json" },
+                        "timeout_seconds": { "type": "integer", "minimum": 15, "maximum": 120, "default": 45 },
+                        "dry_run": dry_run,
+                        "wait_for_rollback": wait,
+                        "changes": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 16,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["path", "action", "expected_sha256"],
+                                "properties": {
+                                    "path": { "type": "string" },
+                                    "action": { "type": "string", "enum": ["write", "delete"] },
+                                    "content_base64": { "type": "string" },
+                                    "expected_sha256": { "type": ["string", "null"] }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            {
+                "name": "ssh_tx_audit",
+                "description": "Read the most recent entries of the server-side audit log (applies, dry-runs, commits, rollbacks, watchdog and boot recoveries).",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["host"],
+                    "properties": {
+                        "host": { "type": "string", "description": "Configured host alias in hosts.json" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": MAX_AUDIT_LIMIT, "default": DEFAULT_AUDIT_LIMIT }
                     }
                 }
             },
@@ -133,6 +181,8 @@ fn tools_list_payload() -> Value {
                     "properties": {
                         "host": { "type": "string", "description": "Configured host alias in hosts.json" },
                         "timeout_seconds": { "type": "integer", "minimum": 15, "maximum": 120, "default": 45 },
+                        "dry_run": dry_run,
+                        "wait_for_rollback": wait,
                         "verify_port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Expected SSH port for Canary verification after applying Port changes" },
                         "changes": {
                             "type": "array",
@@ -163,6 +213,8 @@ fn tools_list_payload() -> Value {
                     "properties": {
                         "host": { "type": "string", "description": "Configured host alias in hosts.json" },
                         "timeout_seconds": { "type": "integer", "minimum": 15, "maximum": 120, "default": 45 },
+                        "dry_run": dry_run,
+                        "wait_for_rollback": wait,
                         "verify_identity": { "type": "string", "description": "Path to new private key for Canary verification during key rotation" },
                         "changes": {
                             "type": "array",
@@ -237,6 +289,38 @@ fn parse_apply_common(
     Ok((profile.clone(), changes, timeout))
 }
 
+fn parse_apply_opts(id: &Value, args: &Value) -> Result<ApplyOptions, JsonRpcResponse> {
+    let flag = |name: &str| -> Result<bool, JsonRpcResponse> {
+        match args.get(name) {
+            None => Ok(false),
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| tool_text_error(id.clone(), &format!("{name} must be a boolean"))),
+        }
+    };
+    Ok(ApplyOptions {
+        dry_run: flag("dry_run")?,
+        initiator: Some("mcp".to_string()),
+        wait_for_watchdog: flag("wait_for_rollback")?,
+    })
+}
+
+fn reject_unknown_args(
+    id: &Value,
+    args: &Value,
+    tool: &str,
+    allowed: &[&str],
+) -> Option<JsonRpcResponse> {
+    let obj = args.as_object()?;
+    if obj.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return Some(tool_text_error(
+            id.clone(),
+            &format!("unknown argument for {tool}"),
+        ));
+    }
+    None
+}
+
 fn dispatch_tool_call(
     id: Value,
     params: &Value,
@@ -279,10 +363,11 @@ fn dispatch_tool_call(
                 Some(v) => match v.as_str() {
                     Some("sshd") => Resource::Sshd,
                     Some("authorized_keys") => Resource::AuthorizedKeys,
+                    Some("firewall") => Resource::Firewall,
                     _ => {
                         return tool_text_error(
                             id,
-                            "invalid resource; expected sshd or authorized_keys",
+                            "invalid resource; expected sshd, authorized_keys or firewall",
                         )
                     }
                 },
@@ -299,17 +384,87 @@ fn dispatch_tool_call(
                 Err(err) => tool_json_result(id, json!({ "ok": false, "error": err }), true),
             }
         }
-        "ssh_tx_apply_sshd" => {
-            if let Some(obj) = args.as_object() {
-                if obj.keys().any(|k| {
-                    !matches!(
-                        k.as_str(),
-                        "host" | "changes" | "timeout_seconds" | "verify_port"
-                    )
-                }) {
-                    return tool_text_error(id, "unknown argument for ssh_tx_apply_sshd");
-                }
+        "ssh_tx_audit" => {
+            if let Some(err) = reject_unknown_args(&id, &args, name, &["host", "limit"]) {
+                return err;
             }
+            let Some(host) = args.get("host").and_then(|v| v.as_str()) else {
+                return tool_text_error(id, "missing required argument: host");
+            };
+            let Some(profile) = hosts.get(host) else {
+                return tool_text_error(id, &format!("unknown host alias: {host}"));
+            };
+            let limit = match args.get("limit") {
+                None => DEFAULT_AUDIT_LIMIT,
+                Some(v) => match v.as_u64() {
+                    Some(l) if (1..=u64::from(MAX_AUDIT_LIMIT)).contains(&l) => l as u32,
+                    _ => {
+                        return tool_text_error(
+                            id,
+                            &format!("limit must be an integer in 1..={MAX_AUDIT_LIMIT}"),
+                        )
+                    }
+                },
+            };
+            match audit_log(profile, limit) {
+                Ok(resp) => tool_json_result(id, json!(resp), !resp.ok),
+                Err(err) => tool_json_result(id, json!({ "ok": false, "error": err }), true),
+            }
+        }
+        "ssh_tx_apply_firewall" => {
+            if let Some(err) = reject_unknown_args(
+                &id,
+                &args,
+                name,
+                &[
+                    "host",
+                    "changes",
+                    "timeout_seconds",
+                    "dry_run",
+                    "wait_for_rollback",
+                ],
+            ) {
+                return err;
+            }
+            let opts = match parse_apply_opts(&id, &args) {
+                Ok(o) => o,
+                Err(e) => return e,
+            };
+            let (profile, changes, timeout) = match parse_apply_common(&id, &args, hosts) {
+                Ok(parsed) => parsed,
+                Err(err_resp) => return err_resp,
+            };
+            let summary = apply_transaction_with(
+                &profile,
+                Resource::Firewall,
+                changes,
+                timeout,
+                CanaryOverrides::default(),
+                &opts,
+            );
+            let is_err = summary.error.is_some();
+            tool_json_result(id, json!(summary), is_err)
+        }
+        "ssh_tx_apply_sshd" => {
+            if let Some(err) = reject_unknown_args(
+                &id,
+                &args,
+                name,
+                &[
+                    "host",
+                    "changes",
+                    "timeout_seconds",
+                    "verify_port",
+                    "dry_run",
+                    "wait_for_rollback",
+                ],
+            ) {
+                return err;
+            }
+            let opts = match parse_apply_opts(&id, &args) {
+                Ok(o) => o,
+                Err(e) => return e,
+            };
             let verify_port = match args.get("verify_port") {
                 None => None,
                 Some(v) => match v.as_u64().and_then(|p| u16::try_from(p).ok()) {
@@ -325,24 +480,37 @@ fn dispatch_tool_call(
                 port: verify_port,
                 identity_file: None,
             };
-            let summary = apply_transaction(&profile, Resource::Sshd, changes, timeout, overrides);
+            let summary = apply_transaction_with(
+                &profile,
+                Resource::Sshd,
+                changes,
+                timeout,
+                overrides,
+                &opts,
+            );
             let is_err = summary.error.is_some();
             tool_json_result(id, json!(summary), is_err)
         }
         "ssh_tx_apply_authorized_keys" => {
-            if let Some(obj) = args.as_object() {
-                if obj.keys().any(|k| {
-                    !matches!(
-                        k.as_str(),
-                        "host" | "changes" | "timeout_seconds" | "verify_identity"
-                    )
-                }) {
-                    return tool_text_error(
-                        id,
-                        "unknown argument for ssh_tx_apply_authorized_keys",
-                    );
-                }
+            if let Some(err) = reject_unknown_args(
+                &id,
+                &args,
+                name,
+                &[
+                    "host",
+                    "changes",
+                    "timeout_seconds",
+                    "verify_identity",
+                    "dry_run",
+                    "wait_for_rollback",
+                ],
+            ) {
+                return err;
             }
+            let opts = match parse_apply_opts(&id, &args) {
+                Ok(o) => o,
+                Err(e) => return e,
+            };
             let verify_identity = match args.get("verify_identity") {
                 None => None,
                 Some(v) => match v.as_str() {
@@ -358,12 +526,13 @@ fn dispatch_tool_call(
                 port: None,
                 identity_file: verify_identity,
             };
-            let summary = apply_transaction(
+            let summary = apply_transaction_with(
                 &profile,
                 Resource::AuthorizedKeys,
                 changes,
                 timeout,
                 overrides,
+                &opts,
             );
             let is_err = summary.error.is_some();
             tool_json_result(id, json!(summary), is_err)

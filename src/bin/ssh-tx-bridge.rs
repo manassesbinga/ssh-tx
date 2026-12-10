@@ -1,8 +1,8 @@
 #[cfg(unix)]
 mod unix_bridge {
     use ssh_tx::protocol::{
-        read_framed_line, write_framed_line, ErrorCode, Response, TxState, MAX_REQUEST_BYTES,
-        MAX_RESPONSE_BYTES, SOCKET_IO_TIMEOUT_MS, SOCKET_PATH,
+        read_framed_line, write_framed_line, ErrorCode, Response, TxState, BRIDGE_REPLY_TIMEOUT_MS,
+        MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, SOCKET_IO_TIMEOUT_MS, SOCKET_PATH,
     };
     use std::env;
     use std::io::{self, Write};
@@ -65,6 +65,7 @@ mod unix_bridge {
             );
         }
         let _ = stream.shutdown(Shutdown::Write);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(BRIDGE_REPLY_TIMEOUT_MS)));
 
         let reply = match read_framed_line(&mut stream, MAX_RESPONSE_BYTES) {
             Ok(r) => r,

@@ -2,7 +2,7 @@ use crate::engine::{LockGuard, SystemOps};
 use crate::policy::{
     parse_proc_net_tcp_listening_ports, parse_proc_stat, parse_sshd_effective_ports,
     validate_authorized_keys_content, validate_authorized_keys_path_lexical,
-    SOCKET_PORT_DROPIN_LOGICAL,
+    validate_firewall_path_lexical, FirewallBackend, SOCKET_PORT_DROPIN_LOGICAL,
 };
 use crate::protocol::{sha256_hex, ActivationMode, ErrorCode, InspectData, InspectFile};
 use crate::state::{collect_sshd_files, resolve_target_path, TargetRoots};
@@ -93,6 +93,74 @@ impl SystemOps for LinuxSystemOps {
         target_user: &str,
     ) -> Result<InspectData, ErrorCode> {
         inspect_authorized_keys(roots, target_user)
+    }
+
+    fn firewall_conflict(&self, backend: FirewallBackend) -> Option<String> {
+        crate::firewall::conflict(backend)
+    }
+
+    fn firewall_runtime_snapshot(
+        &self,
+        backend: FirewallBackend,
+    ) -> Result<Option<Vec<u8>>, ErrorCode> {
+        crate::firewall::runtime_snapshot(backend)
+    }
+
+    fn firewall_validate(&self, backend: FirewallBackend) -> bool {
+        crate::firewall::validate(backend)
+    }
+
+    fn firewall_apply(&self, backend: FirewallBackend) -> bool {
+        crate::firewall::apply(backend)
+    }
+
+    fn firewall_restore(&self, backend: FirewallBackend, runtime: Option<&[u8]>) -> bool {
+        crate::firewall::restore(backend, runtime)
+    }
+
+    fn inspect_firewall(&self, roots: &TargetRoots) -> Result<InspectData, ErrorCode> {
+        crate::firewall::inspect(roots)
+    }
+
+    fn sshd_test_staged(&self, main_config: &Path) -> Option<(bool, Vec<u16>)> {
+        let ok = Command::new("/usr/sbin/sshd")
+            .arg("-t")
+            .arg("-f")
+            .arg(main_config)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?
+            .success();
+        if !ok {
+            return Some((false, Vec::new()));
+        }
+        let out = Command::new("/usr/sbin/sshd")
+            .arg("-T")
+            .arg("-f")
+            .arg(main_config)
+            .output()
+            .ok()?;
+        Some((
+            true,
+            parse_sshd_effective_ports(&String::from_utf8_lossy(&out.stdout)),
+        ))
+    }
+
+    fn firewall_validate_staged(
+        &self,
+        backend: FirewallBackend,
+        staged_main: &Path,
+    ) -> Option<bool> {
+        crate::firewall::validate_staged(backend, staged_main)
+    }
+
+    fn relabel(&self, path: &Path) {
+        crate::firewall::selinux_relabel(path);
+    }
+
+    fn selinux_enforcing(&self) -> bool {
+        crate::firewall::selinux_enforcing()
     }
 }
 
@@ -189,6 +257,20 @@ pub fn validate_managed_path_fs(roots: &TargetRoots, logical_path: &str) -> Resu
             return check_target_safe(&target);
         }
         return check_fs_dir_and_target(&roots.systemd_socket_d_dir, None, &target);
+    }
+
+    if validate_firewall_path_lexical(logical_path).is_ok() {
+        let target = resolve_target_path(roots, logical_path)?;
+        if roots.fs_root == Path::new("/") {
+            let mut chain: Vec<&Path> = Path::new(logical_path).ancestors().skip(1).collect();
+            chain.reverse();
+            for dir in chain {
+                check_parent_dir_safe(dir)?;
+            }
+        } else if let Some(parent) = target.parent() {
+            check_parent_dir_safe(parent)?;
+        }
+        return check_target_safe(&target);
     }
 
     if let Ok(user) = validate_authorized_keys_path_lexical(logical_path) {
@@ -369,7 +451,7 @@ fn systemctl_bin() -> &'static str {
     }
 }
 
-fn systemctl_is_active(unit: &str) -> bool {
+pub(crate) fn systemctl_is_active(unit: &str) -> bool {
     Command::new(systemctl_bin())
         .args(["is-active", "--quiet", unit])
         .status()
@@ -547,6 +629,7 @@ pub fn inspect_sshd(etc_ssh_dir: &Path) -> io::Result<InspectData> {
         config_valid,
         effective_ports,
         files,
+        backend: None,
     })
 }
 
@@ -601,6 +684,7 @@ pub fn inspect_authorized_keys(
         config_valid,
         effective_ports: None,
         files: vec![file_info],
+        backend: None,
     })
 }
 

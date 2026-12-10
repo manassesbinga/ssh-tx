@@ -32,6 +32,10 @@ install -m 0755 -o root -g root "${BIN_DIR}/ssh-tx-guardian" /usr/local/bin/ssh-
 install -d -m 0700 -o root -g root /var/lib/ssh-tx /var/lib/ssh-tx/tx /var/lib/ssh-tx/history /var/lib/ssh-tx/recovery
 install -d -m 0710 -o root -g sshtx /run/ssh-tx
 install -d -m 0755 -o root -g root /etc/systemd/system/ssh.socket.d
+# Firewall drop-in directory (only when nftables is installed and has a main config).
+if [[ -x /usr/sbin/nft && -f /etc/nftables.conf ]]; then
+  install -d -m 0755 -o root -g root /etc/nftables.d
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 install -m 0644 -o root -g root "${SCRIPT_DIR}/ssh-tx-recover.service" /etc/systemd/system/ssh-tx-recover.service

@@ -3,9 +3,11 @@ use base64::Engine;
 use serde_json::json;
 use ssh_tx::engine::{GuardianEngine, LockGuard, SystemOps};
 use ssh_tx::policy::{
-    extract_port_directives, parse_proc_net_tcp_listening_ports, parse_proc_stat,
-    parse_sshd_effective_ports, render_socket_port_dropin, validate_authorized_keys_content,
-    validate_authorized_keys_path_lexical, validate_sshd_path_lexical,
+    extract_port_directives, line_diff, lint_nft_content, lint_sshd_content,
+    parse_proc_net_tcp_listening_ports, parse_proc_stat, parse_sshd_effective_ports,
+    render_socket_port_dropin, validate_authorized_keys_content,
+    validate_authorized_keys_path_lexical, validate_firewall_path_lexical,
+    validate_sshd_path_lexical, FirewallBackend,
 };
 use ssh_tx::protocol::{
     constant_time_eq, decode_change_content, parse_and_validate_request, random_hex,
@@ -76,6 +78,11 @@ struct MockState {
     socket_dropin_reloads: Arc<AtomicUsize>,
     inspect_ok: Arc<AtomicBool>,
     etc_ssh_dir: Arc<Mutex<Option<PathBuf>>>,
+    fw_validate_ok: Arc<AtomicBool>,
+    fw_apply_ok: Arc<AtomicBool>,
+    fw_conflict: Arc<Mutex<Option<String>>>,
+    fw_restores: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
+    fw_applies: Arc<AtomicUsize>,
 }
 
 impl Default for MockState {
@@ -94,9 +101,16 @@ impl Default for MockState {
             socket_dropin_reloads: Arc::new(AtomicUsize::new(0)),
             inspect_ok: Arc::new(AtomicBool::new(true)),
             etc_ssh_dir: Arc::new(Mutex::new(None)),
+            fw_validate_ok: Arc::new(AtomicBool::new(true)),
+            fw_apply_ok: Arc::new(AtomicBool::new(true)),
+            fw_conflict: Arc::new(Mutex::new(None)),
+            fw_restores: Arc::new(Mutex::new(Vec::new())),
+            fw_applies: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
+
+const MOCK_LIVE_RULESET: &[u8] = b"table inet filter {\n\tchain input { type filter hook input priority 0; policy accept; }\n}\n";
 
 struct MockSystemOps {
     st: MockState,
@@ -235,8 +249,38 @@ impl SystemOps for MockSystemOps {
             service_unit: unit,
             config_valid: valid,
             effective_ports: Some(self.effective_ports()),
+            backend: None,
             files,
         })
+    }
+
+    fn firewall_conflict(&self, _backend: FirewallBackend) -> Option<String> {
+        self.st.fw_conflict.lock().unwrap().clone()
+    }
+
+    fn firewall_runtime_snapshot(
+        &self,
+        backend: FirewallBackend,
+    ) -> Result<Option<Vec<u8>>, ErrorCode> {
+        Ok((backend == FirewallBackend::Nftables).then(|| MOCK_LIVE_RULESET.to_vec()))
+    }
+
+    fn firewall_validate(&self, _backend: FirewallBackend) -> bool {
+        self.st.fw_validate_ok.load(Ordering::SeqCst)
+    }
+
+    fn firewall_apply(&self, _backend: FirewallBackend) -> bool {
+        self.st.fw_applies.fetch_add(1, Ordering::SeqCst);
+        self.st.fw_apply_ok.load(Ordering::SeqCst)
+    }
+
+    fn firewall_restore(&self, _backend: FirewallBackend, runtime: Option<&[u8]>) -> bool {
+        self.st
+            .fw_restores
+            .lock()
+            .unwrap()
+            .push(runtime.map(<[u8]>::to_vec));
+        true
     }
 
     fn inspect_authorized_keys(
@@ -261,6 +305,7 @@ impl SystemOps for MockSystemOps {
             service_unit: unit,
             config_valid: valid,
             effective_ports: None,
+            backend: None,
             files: vec![InspectFile {
                 path: logical,
                 present: bytes.is_some(),
@@ -304,6 +349,8 @@ fn make_write_apply(tx_id: &str, path: &str, content: &[u8], expected: Option<St
         tx_id: tx_id.to_string(),
         timeout_seconds: 30,
         reload_service: true,
+        dry_run: false,
+        initiator: None,
         changes: vec![Change {
             path: path.to_string(),
             action: ChangeAction::Write,
@@ -1291,6 +1338,8 @@ fn wb_engine_isolated_flows_f01_to_f16() {
             tx_id: "00000000000000000000000000000f16".into(),
             timeout_seconds: 30,
             reload_service: true,
+            dry_run: false,
+            initiator: None,
             changes: vec![
                 Change {
                     path: "/etc/ssh/sshd_config.d/50-old.conf".into(),
@@ -1611,6 +1660,8 @@ fn wb_v02_authorized_keys_fsm_and_verify_port_args() {
             tx_id: "0000000000000000000000000000a001".into(),
             timeout_seconds: 20,
             reload_service: false,
+            dry_run: false,
+            initiator: None,
             changes: vec![Change {
                 path: "/home/sshtx/.ssh/authorized_keys".into(),
                 action: ChangeAction::Write,
@@ -1634,6 +1685,8 @@ fn wb_v02_authorized_keys_fsm_and_verify_port_args() {
             tx_id: "0000000000000000000000000000a002".into(),
             timeout_seconds: 20,
             reload_service: false,
+            dry_run: false,
+            initiator: None,
             changes: vec![Change {
                 path: "/home/sshtx/.ssh/authorized_keys".into(),
                 action: ChangeAction::Write,
@@ -1674,6 +1727,8 @@ fn wb_v02_authorized_keys_fsm_and_verify_port_args() {
             tx_id: "0000000000000000000000000000a003".into(),
             timeout_seconds: 15,
             reload_service: false,
+            dry_run: false,
+            initiator: None,
             changes: vec![Change {
                 path: "/home/sshtx/.ssh/authorized_keys".into(),
                 action: ChangeAction::Write,
@@ -1752,4 +1807,500 @@ fn wb_linux_kernel_primitives() {
     atomic_write_durable(&sec, b"token", Some(0o600), None).unwrap();
     let mode = fs::metadata(&sec).unwrap().mode() & 0o777;
     assert_eq!(mode, 0o600);
+}
+
+// ---------------------------------------------------------------------------
+// v0.3: firewall transactions, dry-run, audit log
+// ---------------------------------------------------------------------------
+
+const NFT_BASE: &[u8] = b"#!/usr/sbin/nft -f\nflush ruleset\ntable inet filter {\n  chain input { type filter hook input priority 0; policy accept; }\n}\n";
+
+fn fw_apply(tx_id: &str, path: &str, content: &[u8], expected: Option<String>) -> Request {
+    Request::Apply {
+        version: 1,
+        resource: Resource::Firewall,
+        tx_id: tx_id.to_string(),
+        timeout_seconds: 30,
+        reload_service: true,
+        dry_run: false,
+        initiator: Some("test".into()),
+        changes: vec![Change {
+            path: path.to_string(),
+            action: ChangeAction::Write,
+            content_base64: Some(BASE64.encode(content)),
+            expected_sha256: expected,
+        }],
+    }
+}
+
+fn nft_sandbox(sb: &TempSandbox) -> PathBuf {
+    let p = sb.root.join("fs_root/etc/nftables.conf");
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(&p, NFT_BASE).unwrap();
+    p
+}
+
+fn wait_for_idle(eng: &Arc<Mutex<GuardianEngine<MockSystemOps>>>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let dir = eng.lock().unwrap().state_dir.clone();
+        if read_active_tx(&dir).unwrap().is_none() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("transaction did not resolve");
+}
+
+#[test]
+fn wb_firewall_path_policy() {
+    use FirewallBackend::*;
+    for (p, b) in [
+        ("/etc/nftables.conf", Nftables),
+        ("/etc/nftables.d/10-web.nft", Nftables),
+        ("/etc/ufw/user.rules", Ufw),
+        ("/etc/ufw/before6.rules", Ufw),
+        ("/etc/firewalld/firewalld.conf", Firewalld),
+        ("/etc/firewalld/zones/public.xml", Firewalld),
+    ] {
+        assert_eq!(validate_firewall_path_lexical(p), Ok(b), "{p}");
+    }
+    for p in [
+        "/etc/nftables.d/../shadow",
+        "/etc/nftables.d/.hidden.nft",
+        "/etc/nftables.d/web.conf",
+        "/etc/nftables.d/sub/x.nft",
+        "/etc/ufw/ufw.conf",
+        "/etc/firewalld/zones/public.txt",
+        "etc/nftables.conf",
+        "/etc/nftables.conf/",
+    ] {
+        assert!(validate_firewall_path_lexical(p).is_err(), "{p}");
+    }
+    let roots = TargetRoots::production();
+    assert_eq!(
+        resolve_target_path(&roots, "/etc/nftables.d/10-web.nft").unwrap(),
+        PathBuf::from("/etc/nftables.d/10-web.nft")
+    );
+    // Firewall requires reload_service and rejects target_user on inspect.
+    assert!(parse_and_validate_request(
+        r#"{"op":"inspect","version":1,"resource":"firewall","target_user":"root"}"#
+    )
+    .is_err());
+    let mut req = serde_json::to_value(fw_apply(
+        "00000000000000000000000000000fa0",
+        "/etc/nftables.conf",
+        b"x",
+        None,
+    ))
+    .unwrap();
+    req["reload_service"] = json!(false);
+    assert!(parse_and_validate_request(&req.to_string()).is_err());
+}
+
+#[test]
+fn wb_protocol_audit_and_initiator_validation() {
+    assert!(parse_and_validate_request(r#"{"op":"audit","version":1,"limit":20}"#).is_ok());
+    assert!(parse_and_validate_request(r#"{"op":"audit","version":1}"#).is_ok());
+    assert!(parse_and_validate_request(r#"{"op":"audit","version":1,"limit":0}"#).is_err());
+    assert!(parse_and_validate_request(r#"{"op":"audit","version":1,"limit":51}"#).is_err());
+    let mut req = serde_json::to_value(fw_apply(
+        "00000000000000000000000000000fa1",
+        "/etc/nftables.conf",
+        b"x",
+        None,
+    ))
+    .unwrap();
+    assert!(parse_and_validate_request(&req.to_string()).is_ok());
+    req["initiator"] = json!("Bad Initiator!");
+    assert!(parse_and_validate_request(&req.to_string()).is_err());
+    // Old clients (no dry_run / initiator fields) remain wire compatible.
+    req.as_object_mut().unwrap().remove("initiator");
+    assert!(parse_and_validate_request(&req.to_string()).is_ok());
+}
+
+#[test]
+fn wb_firewall_commit_and_watchdog_restores_live_ruleset() {
+    let sb = TempSandbox::new("fw_commit");
+    let (eng, st) = new_test_engine(&sb);
+    GuardianEngine::attach_watchdog(&eng);
+    let conf = nft_sandbox(&sb);
+
+    // Commit path.
+    let new_rules = b"flush ruleset\ntable inet filter {\n  chain input { type filter hook input priority 0; policy drop; tcp dport 22 accept; }\n}\n";
+    let r = GuardianEngine::handle_request(
+        &eng,
+        fw_apply(
+            "00000000000000000000000000000fb1",
+            "/etc/nftables.conf",
+            new_rules,
+            Some(sha256_hex(NFT_BASE)),
+        ),
+        "300:1",
+    );
+    assert_eq!(r.state, TxState::PendingCommit, "{r:?}");
+    assert_eq!(st.fw_applies.load(Ordering::SeqCst), 1);
+    let tok = r.data.unwrap()["commit_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let c = GuardianEngine::handle_request(
+        &eng,
+        Request::Commit {
+            version: 1,
+            tx_id: "00000000000000000000000000000fb1".into(),
+            commit_token: tok,
+        },
+        "300:2",
+    );
+    assert_eq!(c.state, TxState::Committed);
+    assert_eq!(fs::read(&conf).unwrap(), new_rules);
+    assert!(st.fw_restores.lock().unwrap().is_empty());
+
+    // Lockout path: Canary never commits -> watchdog restores files and the live ruleset.
+    eng.lock().unwrap().timeout_override_ms = Some(80);
+    let lockout = b"flush ruleset\ntable inet filter {\n  chain input { type filter hook input priority 0; policy drop; }\n}\n";
+    let r2 = GuardianEngine::handle_request(
+        &eng,
+        fw_apply(
+            "00000000000000000000000000000fb2",
+            "/etc/nftables.conf",
+            lockout,
+            Some(sha256_hex(new_rules)),
+        ),
+        "300:3",
+    );
+    assert_eq!(r2.state, TxState::PendingCommit);
+    assert_eq!(fs::read(&conf).unwrap(), lockout);
+    wait_for_idle(&eng);
+    assert_eq!(fs::read(&conf).unwrap(), new_rules);
+    let restores = st.fw_restores.lock().unwrap().clone();
+    assert_eq!(restores, vec![Some(MOCK_LIVE_RULESET.to_vec())]);
+    let state_dir = eng.lock().unwrap().state_dir.clone();
+    assert_eq!(
+        find_history(&state_dir, "00000000000000000000000000000fb2")
+            .unwrap()
+            .state,
+        TxState::RolledBack
+    );
+}
+
+#[test]
+fn wb_firewall_validation_and_load_failures_roll_back() {
+    let sb = TempSandbox::new("fw_fail");
+    let (eng, st) = new_test_engine(&sb);
+    let conf = nft_sandbox(&sb);
+
+    st.fw_validate_ok.store(false, Ordering::SeqCst);
+    let r = GuardianEngine::handle_request(
+        &eng,
+        fw_apply(
+            "00000000000000000000000000000fc1",
+            "/etc/nftables.conf",
+            b"table broken {",
+            Some(sha256_hex(NFT_BASE)),
+        ),
+        "301:1",
+    );
+    assert_eq!(r.state, TxState::RolledBack);
+    assert_eq!(r.error.unwrap().code, ErrorCode::ValidationFailed);
+    assert_eq!(fs::read(&conf).unwrap(), NFT_BASE);
+    assert_eq!(st.fw_applies.load(Ordering::SeqCst), 0);
+
+    st.fw_validate_ok.store(true, Ordering::SeqCst);
+    st.fw_apply_ok.store(false, Ordering::SeqCst);
+    let r2 = GuardianEngine::handle_request(
+        &eng,
+        fw_apply(
+            "00000000000000000000000000000fc2",
+            "/etc/nftables.d/20-new.nft",
+            b"add rule inet filter input tcp dport 80 accept\n",
+            None,
+        ),
+        "301:2",
+    );
+    assert_eq!(r2.state, TxState::RolledBack);
+    assert_eq!(r2.error.unwrap().code, ErrorCode::HealthcheckFailed);
+    // Newly created drop-in removed again, runtime restored once.
+    assert!(!sb.root.join("fs_root/etc/nftables.d/20-new.nft").exists());
+    assert_eq!(st.fw_restores.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn wb_firewall_conflict_and_mixed_backends_rejected() {
+    let sb = TempSandbox::new("fw_conflict");
+    let (eng, st) = new_test_engine(&sb);
+    let conf = nft_sandbox(&sb);
+
+    *st.fw_conflict.lock().unwrap() = Some("firewalld.service is active".into());
+    let r = GuardianEngine::handle_request(
+        &eng,
+        fw_apply(
+            "00000000000000000000000000000fd1",
+            "/etc/nftables.conf",
+            b"flush ruleset\n",
+            Some(sha256_hex(NFT_BASE)),
+        ),
+        "302:1",
+    );
+    assert_eq!(r.error.unwrap().code, ErrorCode::FirewallBackendConflict);
+    assert_eq!(fs::read(&conf).unwrap(), NFT_BASE);
+    *st.fw_conflict.lock().unwrap() = None;
+
+    let mixed = Request::Apply {
+        version: 1,
+        resource: Resource::Firewall,
+        tx_id: "00000000000000000000000000000fd2".into(),
+        timeout_seconds: 30,
+        reload_service: true,
+        dry_run: false,
+        initiator: None,
+        changes: vec![
+            Change {
+                path: "/etc/nftables.d/a.nft".into(),
+                action: ChangeAction::Write,
+                content_base64: Some(BASE64.encode(b"x")),
+                expected_sha256: None,
+            },
+            Change {
+                path: "/etc/ufw/user.rules".into(),
+                action: ChangeAction::Write,
+                content_base64: Some(BASE64.encode(b"y")),
+                expected_sha256: None,
+            },
+        ],
+    };
+    let r2 = GuardianEngine::handle_request(&eng, mixed, "302:2");
+    assert_eq!(r2.error.unwrap().code, ErrorCode::ProtocolInvalid);
+    // sshd paths are not firewall paths.
+    let r3 = GuardianEngine::handle_request(
+        &eng,
+        fw_apply(
+            "00000000000000000000000000000fd3",
+            "/etc/ssh/sshd_config",
+            b"x",
+            None,
+        ),
+        "302:3",
+    );
+    assert_eq!(r3.error.unwrap().code, ErrorCode::PathForbidden);
+}
+
+#[test]
+fn wb_dry_run_never_mutates_and_reports_lint_and_diff() {
+    let sb = TempSandbox::new("dry_run");
+    let (eng, st) = new_test_engine(&sb);
+    let main = sb.root.join("etc_ssh/sshd_config");
+    let orig = fs::read(&main).unwrap();
+
+    let mut req = make_write_apply(
+        "00000000000000000000000000000de1",
+        "/etc/ssh/sshd_config",
+        b"Port 22\nPasswordAuthentication no\nPubkeyAuthentication no\n",
+        Some(sha256_hex(&orig)),
+    );
+    if let Request::Apply { dry_run, .. } = &mut req {
+        *dry_run = true;
+    }
+    let r = GuardianEngine::handle_request(&eng, req, "400:1");
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.state, TxState::Idle);
+    let data = r.data.unwrap();
+    assert_eq!(data["dry_run"], json!(true));
+    assert_eq!(data["would_apply"], json!(true));
+    let warnings = data["warnings"].to_string();
+    assert!(warnings.contains("PubkeyAuthentication no"), "{warnings}");
+    let diff = data["files"][0]["diff"].as_str().unwrap();
+    assert!(diff.contains("+PubkeyAuthentication no"), "{diff}");
+    // Nothing touched: file, active.tx, reloads, history.
+    assert_eq!(fs::read(&main).unwrap(), orig);
+    let state_dir = eng.lock().unwrap().state_dir.clone();
+    assert!(read_active_tx(&state_dir).unwrap().is_none());
+    assert_eq!(st.reload_calls.load(Ordering::SeqCst), 0);
+    assert!(find_history(&state_dir, "00000000000000000000000000000de1").is_none());
+    assert!(!state_dir
+        .join("dryrun/00000000000000000000000000000de1")
+        .exists());
+
+    // Stale precondition: dry-run reports the failure (with current sha) and still mutates nothing.
+    let mut stale = make_write_apply(
+        "00000000000000000000000000000de2",
+        "/etc/ssh/sshd_config",
+        b"Port 22\n",
+        Some("0".repeat(64)),
+    );
+    if let Request::Apply { dry_run, .. } = &mut stale {
+        *dry_run = true;
+    }
+    let r2 = GuardianEngine::handle_request(&eng, stale, "400:2");
+    assert!(!r2.ok);
+    let err = r2.error.unwrap();
+    assert_eq!(err.code, ErrorCode::PreconditionFailed);
+    assert!(err.message.contains(&sha256_hex(&orig)));
+    assert_eq!(r2.data.unwrap()["would_apply"], json!(false));
+    assert_eq!(fs::read(&main).unwrap(), orig);
+
+    // Firewall dry-run lints a default-drop ruleset without an SSH accept.
+    let sb2 = TempSandbox::new("dry_run_fw");
+    let (eng2, _st2) = new_test_engine(&sb2);
+    let conf = nft_sandbox(&sb2);
+    let mut fw = fw_apply(
+        "00000000000000000000000000000de3",
+        "/etc/nftables.conf",
+        b"flush ruleset\ntable inet filter { chain input { type filter hook input priority 0; policy drop; } }\n",
+        Some(sha256_hex(NFT_BASE)),
+    );
+    if let Request::Apply { dry_run, .. } = &mut fw {
+        *dry_run = true;
+    }
+    let r3 = GuardianEngine::handle_request(&eng2, fw, "401:1");
+    assert!(r3.ok, "{r3:?}");
+    let d3 = r3.data.unwrap();
+    assert_eq!(d3["backend"], json!("nftables"));
+    assert!(d3["warnings"].to_string().contains("lock you out"));
+    assert_eq!(fs::read(&conf).unwrap(), NFT_BASE);
+}
+
+#[test]
+fn wb_audit_log_records_every_transition() {
+    let sb = TempSandbox::new("audit");
+    let (eng, _st) = new_test_engine(&sb);
+    GuardianEngine::attach_watchdog(&eng);
+    let orig = fs::read(sb.root.join("etc_ssh/sshd_config")).unwrap();
+
+    let mut dry = make_write_apply(
+        "00000000000000000000000000000ab0",
+        "/etc/ssh/sshd_config",
+        b"Port 22\nLoginGraceTime 20\n",
+        Some(sha256_hex(&orig)),
+    );
+    if let Request::Apply {
+        dry_run, initiator, ..
+    } = &mut dry
+    {
+        *dry_run = true;
+        *initiator = Some("mcp".into());
+    }
+    GuardianEngine::handle_request(&eng, dry, "500:1");
+
+    let r = GuardianEngine::handle_request(
+        &eng,
+        make_write_apply(
+            "00000000000000000000000000000ab1",
+            "/etc/ssh/sshd_config",
+            b"Port 22\nLoginGraceTime 20\n",
+            Some(sha256_hex(&orig)),
+        ),
+        "500:2",
+    );
+    let tok = r.data.unwrap()["commit_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    GuardianEngine::handle_request(
+        &eng,
+        Request::Commit {
+            version: 1,
+            tx_id: "00000000000000000000000000000ab1".into(),
+            commit_token: tok,
+        },
+        "500:3",
+    );
+    // Inspect/status are not audited.
+    GuardianEngine::handle_request(
+        &eng,
+        Request::Status {
+            version: 1,
+            tx_id: "00000000000000000000000000000ab1".into(),
+        },
+        "500:4",
+    );
+
+    let a = GuardianEngine::handle_request(
+        &eng,
+        Request::Audit {
+            version: 1,
+            limit: 50,
+        },
+        "500:5",
+    );
+    assert!(a.ok);
+    let records = a.data.unwrap()["records"].as_array().unwrap().clone();
+    let events: Vec<(String, bool)> = records
+        .iter()
+        .map(|r| {
+            (
+                r["event"].as_str().unwrap().to_string(),
+                r["dry_run"].as_bool().unwrap_or(false),
+            )
+        })
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            ("apply".to_string(), true),
+            ("apply".to_string(), false),
+            ("commit".to_string(), false)
+        ]
+    );
+    assert_eq!(records[0]["initiator"], json!("mcp"));
+    assert_eq!(records[0]["paths"][0], json!("/etc/ssh/sshd_config"));
+    assert_eq!(records[2]["state"], json!("COMMITTED"));
+
+    // Watchdog rollbacks are audited too.
+    eng.lock().unwrap().timeout_override_ms = Some(60);
+    let cur = fs::read(sb.root.join("etc_ssh/sshd_config")).unwrap();
+    GuardianEngine::handle_request(
+        &eng,
+        make_write_apply(
+            "00000000000000000000000000000ab2",
+            "/etc/ssh/sshd_config",
+            b"Port 22\n",
+            Some(sha256_hex(&cur)),
+        ),
+        "500:6",
+    );
+    wait_for_idle(&eng);
+    let a2 = GuardianEngine::handle_request(
+        &eng,
+        Request::Audit {
+            version: 1,
+            limit: 1,
+        },
+        "500:7",
+    );
+    let last = a2.data.unwrap()["records"][0].clone();
+    assert_eq!(last["event"], json!("watchdog_rollback"));
+    assert_eq!(last["state"], json!("ROLLED_BACK"));
+}
+
+#[test]
+fn wb_lint_and_diff_helpers() {
+    let w = lint_sshd_content(
+        "DenyUsers sshtx\nAllowUsers alice\nAuthenticationMethods publickey,password\nPort 2222\n",
+        "sshtx",
+    );
+    let joined = w.join("\n");
+    for needle in [
+        "DenyUsers",
+        "AllowUsers",
+        "AuthenticationMethods",
+        "--verify-port 2222",
+    ] {
+        assert!(joined.contains(needle), "missing {needle} in {joined}");
+    }
+    assert!(lint_sshd_content("LoginGraceTime 30\nAllowUsers sshtx ops\n", "sshtx").is_empty());
+
+    assert!(
+        lint_nft_content("chain input { policy drop; tcp dport 22 accept; }", &[22]).is_empty()
+    );
+    assert!(!lint_nft_content("chain input { policy drop; }", &[22]).is_empty());
+    assert!(lint_nft_content("tcp dport 22 drop", &[22])
+        .iter()
+        .any(|m| m.contains("blocks the SSH port")));
+
+    let d = line_diff("a\nb\nc\n", "a\nB\nc\nd\n", 4096);
+    assert!(d.contains("-b") && d.contains("+B") && d.contains("+d") && d.contains(" a"));
+    let truncated = line_diff("", &"x\n".repeat(5000), 64);
+    assert!(truncated.ends_with("(diff truncated)\n"));
 }

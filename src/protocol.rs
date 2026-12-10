@@ -12,11 +12,16 @@ pub const MAX_REQUEST_BYTES: usize = 65_536;
 pub const MAX_RESPONSE_BYTES: usize = 65_536;
 pub const MAX_DECODED_CONTENT_BYTES: usize = 32_768;
 pub const SOCKET_IO_TIMEOUT_MS: u64 = 5_000;
+/// How long the bridge waits for the guardian's reply: an apply may reload sshd, wait for
+/// listeners, or load a firewall ruleset, which can take several seconds on a busy host.
+pub const BRIDGE_REPLY_TIMEOUT_MS: u64 = 90_000;
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 45;
 pub const MIN_TIMEOUT_SECONDS: u64 = 15;
 pub const MAX_TIMEOUT_SECONDS: u64 = 120;
 pub const MAX_CHANGES: usize = 16;
 pub const MAX_HISTORY_FILES: usize = 20;
+pub const MAX_AUDIT_LIMIT: u32 = 50;
+pub const DEFAULT_AUDIT_LIMIT: u32 = 20;
 
 pub const SOCKET_DIR: &str = "/run/ssh-tx";
 pub const SOCKET_PATH: &str = "/run/ssh-tx/guardian.sock";
@@ -49,6 +54,7 @@ pub enum ErrorCode {
     RecoveryRequired,
     HostKeyMismatch,
     SocketActivatedPortUnsupported,
+    FirewallBackendConflict,
 }
 
 impl ErrorCode {
@@ -72,6 +78,7 @@ impl ErrorCode {
             Self::RecoveryRequired => "RECOVERY_REQUIRED",
             Self::HostKeyMismatch => "HOST_KEY_MISMATCH",
             Self::SocketActivatedPortUnsupported => "SOCKET_ACTIVATED_PORT_UNSUPPORTED",
+            Self::FirewallBackendConflict => "FIREWALL_BACKEND_CONFLICT",
         }
     }
 }
@@ -160,6 +167,22 @@ pub enum Resource {
     #[default]
     Sshd,
     AuthorizedKeys,
+    Firewall,
+}
+
+impl Resource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sshd => "sshd",
+            Self::AuthorizedKeys => "authorized_keys",
+            Self::Firewall => "firewall",
+        }
+    }
+
+    /// Resources whose runtime service must be reloaded as part of the transaction.
+    pub fn requires_reload(self) -> bool {
+        matches!(self, Self::Sshd | Self::Firewall)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +219,12 @@ pub enum Request {
         timeout_seconds: u64,
         reload_service: bool,
         changes: Vec<Change>,
+        /// Validate everything (paths, preconditions, syntax, lockout lint) without mutating the host.
+        #[serde(default, skip_serializing_if = "is_false")]
+        dry_run: bool,
+        /// Free-form initiator tag recorded in the audit log (e.g. `cli`, `mcp`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initiator: Option<String>,
     },
     Commit {
         version: u32,
@@ -211,6 +240,27 @@ pub enum Request {
         version: u32,
         tx_id: String,
     },
+    Audit {
+        version: u32,
+        #[serde(default = "default_audit_limit")]
+        limit: u32,
+    },
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn default_audit_limit() -> u32 {
+    DEFAULT_AUDIT_LIMIT
+}
+
+/// `[a-z0-9._-]{1,32}`
+pub fn is_valid_initiator(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
 impl Request {
@@ -221,12 +271,13 @@ impl Request {
             Self::Commit { .. } => "commit",
             Self::Rollback { .. } => "rollback",
             Self::Status { .. } => "status",
+            Self::Audit { .. } => "audit",
         }
     }
 
     pub fn tx_id(&self) -> Option<&str> {
         match self {
-            Self::Inspect { .. } => None,
+            Self::Inspect { .. } | Self::Audit { .. } => None,
             Self::Apply { tx_id, .. }
             | Self::Commit { tx_id, .. }
             | Self::Rollback { tx_id, .. }
@@ -262,6 +313,9 @@ pub struct InspectData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_ports: Option<Vec<u16>>,
     pub files: Vec<InspectFile>,
+    /// Firewall backend in effect (`nftables`, `ufw`, `firewalld`) for `resource: firewall`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -470,6 +524,16 @@ pub fn parse_and_validate_request(line: &str) -> Result<Request, ErrorCode> {
                         }
                     }
                 }
+                Resource::Firewall => {
+                    if target_user.is_some() {
+                        return Err(ErrorCode::ProtocolInvalid);
+                    }
+                }
+            }
+        }
+        Request::Audit { version, limit } => {
+            if *version != PROTOCOL_VERSION || *limit == 0 || *limit > MAX_AUDIT_LIMIT {
+                return Err(ErrorCode::ProtocolInvalid);
             }
         }
         Request::Apply {
@@ -479,10 +543,17 @@ pub fn parse_and_validate_request(line: &str) -> Result<Request, ErrorCode> {
             timeout_seconds,
             reload_service,
             changes,
+            initiator,
+            ..
         } => {
+            if let Some(init) = initiator {
+                if !is_valid_initiator(init) {
+                    return Err(ErrorCode::ProtocolInvalid);
+                }
+            }
             if *version != PROTOCOL_VERSION
                 || !is_hex_lower(tx_id, 32)
-                || (*resource == Resource::Sshd && !*reload_service)
+                || (resource.requires_reload() && !*reload_service)
                 || !(MIN_TIMEOUT_SECONDS..=MAX_TIMEOUT_SECONDS).contains(timeout_seconds)
                 || changes.is_empty()
                 || changes.len() > MAX_CHANGES

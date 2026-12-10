@@ -1,15 +1,18 @@
 [Unit]
 Description=ssh-tx Transactional Guardian
 After=local-fs.target ssh-tx-recover.service
-Requires=ssh-tx-recover.service
+# Wants (not Requires): if boot recovery ends in RECOVERY_REQUIRED, the guardian must still
+# start so operators can inspect/status remotely; it refuses every mutation in that state.
+Wants=ssh-tx-recover.service
 
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/ssh-tx-guardian --serve
 Restart=on-failure
 RestartSec=2
-MemoryMax=32M
-TasksMax=16
+# ufw and firewall-cmd are Python programs started as children of the guardian.
+MemoryMax=160M
+TasksMax=32
 LimitNOFILE=256
 RuntimeDirectory=ssh-tx
 RuntimeDirectoryMode=0710
@@ -17,6 +20,11 @@ PrivateTmp=yes
 ProtectHome=no
 ProtectSystem=strict
 ReadWritePaths=/etc/ssh /var/lib/ssh-tx /etc/systemd/system/ssh.socket.d /home /root
+# Firewall resources (v0.3+). "-" = skip when the path does not exist on this host.
+# /etc/nftables.conf is a single-file bind mount: ssh-tx writes it in place (durably).
+ReadWritePaths=-/etc/nftables.conf -/etc/nftables.d -/etc/ufw -/etc/firewalld
+# ufw and iptables take their locks in /run (/run/ufw.lock, /run/xtables.lock).
+ReadWritePaths=/run
 
 [Install]
 WantedBy=multi-user.target

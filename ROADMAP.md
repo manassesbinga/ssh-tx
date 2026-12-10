@@ -14,26 +14,26 @@ The core engine — transactions, snapshots, server-side watchdog, Canary verifi
 - Native MCP server (3 tools)
 - Static musl server binaries; Linux, Windows and macOS clients
 
-## v0.3.0 — Firewall transactions (next)
+## v0.3.0 — Firewall transactions (done)
 
-Firewall rules cause more remote lockouts than `sshd` itself, so they come first.
+- **nftables**: `/etc/nftables.conf`, `/etc/nftables.d/*.nft`; `nft -c -f`; rollback restores files and the live ruleset
+- **ufw** rule files and **firewalld** zones, with backend conflict detection
+- **MCP**: `ssh_tx_apply_firewall`, `ssh_tx_audit`, `resource: "firewall"` in `ssh_tx_inspect`
+- **`--dry-run`** with staged syntax checks, lockout lint and diff
+- **JSONL audit log** with initiator (CLI vs MCP); `--wait`; human `--format text`
+- `ssh-tx-guardian --resolve-recovery` for `RECOVERY_REQUIRED`
+- CI on Node 24 action versions
+- Verified on a real host: 13 E2E scenarios (sshd, nftables, ufw, firewalld)
 
-- **nftables resource**: transactional replacement of `/etc/nftables.conf` and `/etc/nftables.d/*.nft`, validated with `nft -c -f`, applied atomically, Canary-verified, auto-rolled back by the watchdog
-- **ufw resource**: transactional ufw rule sets with the same Canary + watchdog guarantees
-- **New MCP tool** `ssh_tx_apply_firewall` (plus `resource: "firewall"` in `ssh_tx_inspect`)
-- **`--dry-run`**: run every precondition, path and syntax check (`sshd -t`, `nft -c`) without mutating the host
-- **JSONL audit log**: one record per transaction state change (`/var/lib/ssh-tx/audit.jsonl`), including who/what initiated it (CLI vs MCP)
-- CI maintenance: move to Node 24 compatible action versions
+## v0.4.0 — Distribution and platforms (done, RHEL testing pending)
 
-## v0.4.0 — Distribution and platforms
-
-- RHEL / Fedora / Rocky / Alma support: `sshd.service`, SELinux contexts (`restorecon` on written files), `firewalld` coexistence
-- `.deb` and `.rpm` packages with systemd units
-- VM test matrix extended to Debian, Ubuntu LTS, RHEL-family
+- `.deb` and `.rpm` packages (`ssh-tx-guardian --authorize-key` for onboarding); `.deb` verified on Ubuntu 24.04
+- RHEL / Fedora / Rocky / Alma code paths: `sshd.service`, SELinux `restorecon`, `firewalld`
+- **Still open:** run the E2E suite on a real RHEL-family VM and Debian 12
 
 ## Validation gate (before any paid offering)
 
-After v0.3.0 ships and is announced, measure demand for **6–8 weeks** before building commercial features. Signals we look for:
+After v0.4.0 ships and is announced (demo videos in `docs/videos/`), measure demand for **6–8 weeks** before building commercial features. Signals we look for:
 
 - Steady external adoption (stars, installs, release downloads)
 - Issues and pull requests from people outside the project

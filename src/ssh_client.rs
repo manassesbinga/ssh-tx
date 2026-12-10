@@ -26,7 +26,7 @@ pub struct CanaryOverrides {
     pub identity_file: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApplySummary {
     pub state: ClientTxState,
@@ -35,6 +35,20 @@ pub struct ApplySummary {
     pub ssh_access_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorDetail>,
+    /// Dry-run report, or the watchdog resolution when `wait` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+/// Extra knobs for [`apply_transaction_with`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApplyOptions {
+    /// Validate only; never mutates the host and never sends a commit.
+    pub dry_run: bool,
+    /// Audit tag recorded by the guardian (`cli`, `mcp`, ...).
+    pub initiator: Option<String>,
+    /// When the Canary fails, keep polling `status` until the watchdog resolves the transaction.
+    pub wait_for_watchdog: bool,
 }
 
 pub fn load_hosts_config(path: &Path) -> Result<HashMap<String, HostProfile>, String> {
@@ -84,6 +98,11 @@ pub fn build_ssh_args_with_alias(
         "PermitLocalCommand=no".to_string(),
         "-o".to_string(),
         "RequestTTY=no".to_string(),
+        // A firewall change can silently drop even the established session: never hang forever.
+        "-o".to_string(),
+        "ServerAliveInterval=5".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
     ]);
 
     if let Some(algos) = pinned_host_key_algorithms_with_alias(profile, host_key_alias) {
@@ -334,12 +353,94 @@ pub fn apply_sshd_transaction(
     )
 }
 
+pub fn audit_log(profile: &HostProfile, limit: u32) -> Result<Response, ErrorDetail> {
+    let req = Request::Audit {
+        version: PROTOCOL_VERSION,
+        limit,
+    };
+    send_request(profile, &req, false)
+}
+
 pub fn apply_transaction(
     profile: &HostProfile,
     resource: Resource,
     changes: Vec<Change>,
     timeout_seconds: u64,
     overrides: CanaryOverrides,
+) -> ApplySummary {
+    apply_transaction_with(
+        profile,
+        resource,
+        changes,
+        timeout_seconds,
+        overrides,
+        &ApplyOptions::default(),
+    )
+}
+
+/// Polls `status` over fresh SSH connections until the guardian reports a terminal state
+/// (the watchdog fires at `timeout_seconds`), or until a grace period elapses.
+pub fn wait_for_resolution(
+    profile: &HostProfile,
+    tx_id: &str,
+    timeout_seconds: u64,
+) -> Option<(ClientTxState, u64)> {
+    let start = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs(timeout_seconds + 45);
+    let req = Request::Status {
+        version: PROTOCOL_VERSION,
+        tx_id: tx_id.to_string(),
+    };
+    while start.elapsed() < limit {
+        if let Ok(resp) = send_request_with_alias(profile, &req, true, None) {
+            if matches!(
+                resp.state,
+                TxState::Committed
+                    | TxState::RolledBack
+                    | TxState::RecoveryRequired
+                    | TxState::RollbackFailed
+            ) {
+                return Some((resp.state.into(), start.elapsed().as_secs()));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+    None
+}
+
+pub fn apply_transaction_with(
+    profile: &HostProfile,
+    resource: Resource,
+    changes: Vec<Change>,
+    timeout_seconds: u64,
+    overrides: CanaryOverrides,
+    opts: &ApplyOptions,
+) -> ApplySummary {
+    let mut summary =
+        apply_transaction_inner(profile, resource, changes, timeout_seconds, overrides, opts);
+    if opts.wait_for_watchdog && summary.state == ClientTxState::UncertainPendingWatchdog {
+        let resolution = wait_for_resolution(profile, &summary.tx_id, timeout_seconds);
+        let watchdog = match resolution {
+            Some((state, waited)) => {
+                summary.state = state;
+                serde_json::json!({ "final_state": state, "waited_seconds": waited })
+            }
+            None => {
+                serde_json::json!({ "final_state": null, "note": "host still unreachable; check `ssh-tx status` later" })
+            }
+        };
+        summary.data = Some(serde_json::json!({ "watchdog": watchdog }));
+    }
+    summary
+}
+
+fn apply_transaction_inner(
+    profile: &HostProfile,
+    resource: Resource,
+    changes: Vec<Change>,
+    timeout_seconds: u64,
+    overrides: CanaryOverrides,
+    opts: &ApplyOptions,
 ) -> ApplySummary {
     let tx_id = match random_hex(16) {
         Ok(id) => id,
@@ -353,6 +454,7 @@ pub fn apply_transaction(
                     code,
                     message: "entropy generation failed".to_string(),
                 }),
+                data: None,
             };
         }
     };
@@ -362,14 +464,16 @@ pub fn apply_transaction(
         resource,
         tx_id: tx_id.clone(),
         timeout_seconds,
-        reload_service: resource == Resource::Sshd,
+        reload_service: resource.requires_reload(),
         changes,
+        dry_run: opts.dry_run,
+        initiator: opts.initiator.clone(),
     };
 
     let apply_resp = match send_request(profile, &apply_req, false) {
         Ok(r) => r,
         Err(err) => {
-            let state = if err.code == ErrorCode::HostKeyMismatch {
+            let state = if err.code == ErrorCode::HostKeyMismatch || opts.dry_run {
                 ClientTxState::Idle
             } else {
                 ClientTxState::UncertainPendingWatchdog
@@ -380,17 +484,19 @@ pub fn apply_transaction(
                 service_health_ok: false,
                 ssh_access_verified: false,
                 error: Some(err),
+                data: None,
             };
         }
     };
 
-    if !apply_resp.ok || apply_resp.state != TxState::PendingCommit {
+    if opts.dry_run || !apply_resp.ok || apply_resp.state != TxState::PendingCommit {
         return ApplySummary {
             state: apply_resp.state.into(),
             tx_id,
             service_health_ok: apply_resp.service_health_ok,
             ssh_access_verified: apply_resp.ssh_access_verified,
             error: apply_resp.error,
+            data: if opts.dry_run { apply_resp.data } else { None },
         };
     }
 
@@ -410,6 +516,7 @@ pub fn apply_transaction(
                 code: ErrorCode::ProtocolInvalid,
                 message: "missing commit_token in PENDING_COMMIT response".to_string(),
             }),
+            data: None,
         };
     };
 
@@ -443,6 +550,7 @@ pub fn apply_transaction(
             service_health_ok: commit_resp.service_health_ok,
             ssh_access_verified: commit_resp.ssh_access_verified,
             error: commit_resp.error,
+            data: None,
         },
         Err(err) => ApplySummary {
             state: ClientTxState::UncertainPendingWatchdog,
@@ -450,6 +558,7 @@ pub fn apply_transaction(
             service_health_ok: apply_resp.service_health_ok,
             ssh_access_verified: false,
             error: Some(err),
+            data: None,
         },
     }
 }

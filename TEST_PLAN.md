@@ -136,6 +136,34 @@ Os testes dividem-se em duas camadas complementares (nenhuma substitui a outra):
 
 ---
 
+## 3b. Aceitação real v0.3 / v0.4 (firewall, dry-run, auditoria, pacotes)
+
+Executados num host real (VM ou distro WSL descartável) preparado com
+`demo/lab/setup-lab.sh`. Cada cenário verifica o resultado no host (ficheiros, `nft list
+ruleset`, acesso SSH), não apenas a resposta do cliente.
+
+| ID | Script | Cenário | Esperado |
+| :--- | :--- | :--- | :--- |
+| `E01` | `demo/lab/e2e.sh` | dry-run de `PubkeyAuthentication no` | aviso de lint, `sshd -t` na cópia passa, host intacto |
+| `E02` | | aplicar o mesmo com `--wait` | `ROLLED_BACK` pelo watchdog, acesso restaurado |
+| `E03` | | hardening válido + remoção | `COMMITTED` nas duas transações |
+| `E04` | | dry-run de `tcp dport 22 drop` | aviso "blocks the SSH port", `nft -c` passa, ruleset ativo intacto |
+| `E05` | | aplicar o mesmo com `--wait` | `ROLLED_BACK`; ficheiro **e** ruleset ativo restaurados |
+| `E06` | | regra válida (bloquear redes de scanners) | `COMMITTED`, regra ativa |
+| `E07` | | `ssh-tx audit` | contém dry-runs, commits, `watchdog_rollback`, `initiator: cli` |
+| `U01` | `demo/lab/e2e-backends.sh` | ufw: nova regra em `user.rules` | `COMMITTED`, regra ativa |
+| `U02` | | ufw: `DROP` da porta 22 em `before.rules` | lint avisa; `ROLLED_BACK`; backend detetado `ufw` |
+| `U03` | | nftables com ufw ativo | `FIREWALL_BACKEND_CONFLICT` |
+| `F01` | | firewalld: porta nova na zona `public` | `COMMITTED`, porta ativa |
+| `F02` | | firewalld: XML inválido | `VALIDATION_FAILED` (`--check-config`), `ROLLED_BACK` |
+| `F03` | | nftables com firewalld ativo | `FIREWALL_BACKEND_CONFLICT` |
+| `P01` | manual | `dpkg -i` do `.deb`, depois `E01`–`E07`, `dpkg -r`, reinstalar | serviços ativados a partir de `/usr/lib/systemd/system`; remoção mantém `/var/lib/ssh-tx` |
+
+Resultado em 2026-12-10, Ubuntu 24.04.5 (WSL2, systemd): **todos passaram**. Pendente: o
+`.rpm` e os caminhos RHEL/SELinux ainda não foram executados num host RHEL/Fedora real.
+
+---
+
 ## 4. Critérios Objetivos de Aprovação (Gate da v1)
 
 A v1 do `ssh-tx` só está pronta para uso ou expansão para outros recursos (firewall, rede, serviços genéricos) quando **todos** os critérios abaixo forem cumpridos:

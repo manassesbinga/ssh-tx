@@ -1,11 +1,13 @@
 [package]
 name = "ssh-tx"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2021"
-description = "Transactional sshd configuration tool with server-side watchdog auto-rollback, Canary SSH verification, and native MCP server."
+description = "Transactional sshd and firewall changes with server-side watchdog auto-rollback, Canary SSH verification, and native MCP server."
 license = "MIT"
+authors = ["Manasses Cahunda <207582645+manassesbinga@users.noreply.github.com>"]
+repository = "https://github.com/manassesbinga/ssh-tx"
 readme = "README.md"
-keywords = ["ssh", "sshd", "mcp", "rollback", "linux"]
+keywords = ["ssh", "firewall", "mcp", "rollback", "linux"]
 categories = ["command-line-utilities", "administration"]
 
 [dependencies]
@@ -32,6 +34,48 @@ path = "src/bin/ssh-tx-bridge.rs"
 [[bin]]
 name = "ssh-tx-guardian"
 path = "src/bin/ssh-tx-guardian.rs"
+
+# Server packages. Build the static binaries first, then:
+#   cargo deb --no-build --no-strip --target x86_64-unknown-linux-musl
+#   cargo generate-rpm --target x86_64-unknown-linux-musl
+[package.metadata.deb]
+section = "admin"
+priority = "optional"
+depends = "openssh-server, passwd"
+suggests = "nftables, ufw, firewalld"
+extended-description = "Apply sshd and firewall changes over SSH with a server-side watchdog: unless a second, independent SSH login succeeds in time, the previous configuration is restored."
+maintainer-scripts = "deploy/pkg/debian/"
+assets = [
+  ["target/release/ssh-tx", "usr/local/bin/", "755"],
+  ["target/release/ssh-tx-bridge", "usr/local/bin/", "755"],
+  ["target/release/ssh-tx-guardian", "usr/local/bin/", "755"],
+  ["deploy/ssh-tx-guardian.service", "usr/lib/systemd/system/", "644"],
+  ["deploy/ssh-tx-recover.service", "usr/lib/systemd/system/", "644"],
+  ["deploy/pkg/setup-host.sh", "usr/share/ssh-tx/", "755"],
+  ["README.md", "usr/share/doc/ssh-tx/", "644"],
+  ["LICENSE", "usr/share/doc/ssh-tx/", "644"],
+]
+
+[package.metadata.generate-rpm]
+summary = "Transactional sshd and firewall changes with automatic rollback"
+post_install_script = "deploy/pkg/rpm/post_install.sh"
+pre_uninstall_script = "deploy/pkg/rpm/pre_uninstall.sh"
+post_uninstall_script = "deploy/pkg/rpm/post_uninstall.sh"
+auto-req = "no"
+assets = [
+  { source = "target/release/ssh-tx", dest = "/usr/local/bin/ssh-tx", mode = "755" },
+  { source = "target/release/ssh-tx-bridge", dest = "/usr/local/bin/ssh-tx-bridge", mode = "755" },
+  { source = "target/release/ssh-tx-guardian", dest = "/usr/local/bin/ssh-tx-guardian", mode = "755" },
+  { source = "deploy/ssh-tx-guardian.service", dest = "/usr/lib/systemd/system/ssh-tx-guardian.service", mode = "644" },
+  { source = "deploy/ssh-tx-recover.service", dest = "/usr/lib/systemd/system/ssh-tx-recover.service", mode = "644" },
+  { source = "deploy/pkg/setup-host.sh", dest = "/usr/share/ssh-tx/setup-host.sh", mode = "755" },
+  { source = "README.md", dest = "/usr/share/doc/ssh-tx/README.md", mode = "644", doc = true },
+  { source = "LICENSE", dest = "/usr/share/doc/ssh-tx/LICENSE", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+openssh-server = "*"
+shadow-utils = "*"
 
 [profile.release]
 opt-level = "s"

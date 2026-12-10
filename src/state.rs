@@ -1,5 +1,6 @@
 use crate::policy::{
-    validate_authorized_keys_path_lexical, validate_sshd_path_lexical, SOCKET_PORT_DROPIN_LOGICAL,
+    validate_authorized_keys_path_lexical, validate_firewall_path_lexical,
+    validate_sshd_path_lexical, SOCKET_PORT_DROPIN_LOGICAL,
 };
 use crate::protocol::{
     sha256_hex, ActivationMode, Change, ChangeAction, ErrorCode, Resource, TxState,
@@ -125,6 +126,7 @@ pub fn validate_managed_path_lexical(path: &str) -> Result<(), ErrorCode> {
     if validate_sshd_path_lexical(path).is_ok()
         || path == SOCKET_PORT_DROPIN_LOGICAL
         || validate_authorized_keys_path_lexical(path).is_ok()
+        || validate_firewall_path_lexical(path).is_ok()
     {
         Ok(())
     } else if path.as_bytes().contains(&0) {
@@ -144,6 +146,9 @@ pub fn snapshot_name_for_path(path: &str) -> Result<String, ErrorCode> {
         Ok(format!("d__{name}"))
     } else if path == SOCKET_PORT_DROPIN_LOGICAL {
         Ok("systemd__99-ssh-tx-port.conf".to_string())
+    } else if validate_firewall_path_lexical(path).is_ok() {
+        // `/etc/nftables.d/10-web.nft` -> `fw__etc__nftables.d__10-web.nft` (unique, flat, no slashes).
+        Ok(format!("fw{}", path.replace('/', "__")))
     } else {
         let user = validate_authorized_keys_path_lexical(path)?;
         Ok(format!("ak__{user}"))
@@ -162,6 +167,10 @@ pub fn resolve_target_path(roots: &TargetRoots, logical_path: &str) -> Result<Pa
     }
     if logical_path == SOCKET_PORT_DROPIN_LOGICAL {
         return Ok(roots.systemd_socket_d_dir.join("99-ssh-tx-port.conf"));
+    }
+    if validate_firewall_path_lexical(logical_path).is_ok() {
+        let rel = logical_path.trim_start_matches('/');
+        return Ok(roots.fs_root.join(rel));
     }
     let user = validate_authorized_keys_path_lexical(logical_path)?;
     if user == "root" {
@@ -277,7 +286,55 @@ fn read_file_meta(_meta: &fs::Metadata) -> (Option<u32>, Option<u32>, Option<u32
     (Some(0o644), None, None)
 }
 
+/// `EROFS` (parent directory read-only, e.g. systemd `ProtectSystem=strict`) or `EBUSY`
+/// (destination is a single-file bind mount, so it cannot be replaced by rename).
+#[cfg(unix)]
+fn needs_in_place_write(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EROFS) | Some(libc::EBUSY))
+}
+
+#[cfg(not(unix))]
+fn needs_in_place_write(_e: &io::Error) -> bool {
+    false
+}
+
+/// Durable in-place rewrite of an existing file (truncate + write + fsync). Used only when an
+/// atomic rename is impossible; a crash mid-write is covered by the transaction snapshot and
+/// the early-boot recovery unit.
+fn in_place_write_durable(
+    dest: &Path,
+    content: &[u8],
+    mode: Option<u32>,
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dest)?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "in-place write requires an existing regular file",
+        ));
+    }
+    let mut file = OpenOptions::new().write(true).truncate(true).open(dest)?;
+    file.write_all(content)?;
+    apply_metadata(&file, mode, owner)?;
+    file.sync_all()
+}
+
 pub fn atomic_write_durable(
+    dest: &Path,
+    content: &[u8],
+    mode: Option<u32>,
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    match atomic_write_rename(dest, content, mode, owner) {
+        Err(e) if needs_in_place_write(&e) && dest.is_file() => {
+            in_place_write_durable(dest, content, mode, owner)
+        }
+        other => other,
+    }
+}
+
+fn atomic_write_rename(
     dest: &Path,
     content: &[u8],
     mode: Option<u32>,
@@ -626,6 +683,94 @@ pub fn find_history(state_dir: &Path, tx_id: &str) -> Option<HistoryRecord> {
         }
     }
     best
+}
+
+// ---------------------------------------------------------------------------
+// Firewall runtime snapshot (live ruleset captured before mutation)
+// ---------------------------------------------------------------------------
+
+pub const RUNTIME_SNAPSHOT_FILE: &str = "runtime.fw";
+
+pub fn write_runtime_snapshot(state_dir: &Path, tx_id: &str, bytes: &[u8]) -> io::Result<()> {
+    let tx_dir = state_dir.join("tx").join(tx_id);
+    atomic_write_durable(
+        &tx_dir.join(RUNTIME_SNAPSHOT_FILE),
+        bytes,
+        Some(0o600),
+        None,
+    )
+}
+
+pub fn read_runtime_snapshot(tx_dir: &Path) -> Option<Vec<u8>> {
+    fs::read(tx_dir.join(RUNTIME_SNAPSHOT_FILE)).ok()
+}
+
+// ---------------------------------------------------------------------------
+// Audit log (JSONL, append-only, size-rotated)
+// ---------------------------------------------------------------------------
+
+pub const AUDIT_FILE: &str = "audit.jsonl";
+pub const AUDIT_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    pub ts_unix_ms: u128,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    pub ok: bool,
+    pub state: TxState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ErrorCode>,
+}
+
+/// Appends one JSON line to `<state_dir>/audit.jsonl`, rotating to `audit.jsonl.1` past 5 MiB.
+pub fn append_audit(state_dir: &Path, record: &AuditRecord) -> io::Result<()> {
+    let path = state_dir.join(AUDIT_FILE);
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() >= AUDIT_ROTATE_BYTES {
+            let _ = fs::rename(&path, state_dir.join(format!("{AUDIT_FILE}.1")));
+        }
+    }
+    let mut line = serde_json::to_vec(record)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    line.push(b'\n');
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&path)?;
+    f.write_all(&line)?;
+    f.sync_data()
+}
+
+/// Returns up to `limit` most recent audit records (oldest first).
+pub fn read_audit_tail(state_dir: &Path, limit: usize) -> Vec<AuditRecord> {
+    let mut out: Vec<AuditRecord> = Vec::new();
+    for name in [format!("{AUDIT_FILE}.1"), AUDIT_FILE.to_string()] {
+        if let Ok(content) = fs::read_to_string(state_dir.join(name)) {
+            out.extend(
+                content
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<AuditRecord>(l).ok()),
+            );
+        }
+    }
+    let skip = out.len().saturating_sub(limit);
+    out.split_off(skip)
 }
 
 pub fn move_to_recovery(state_dir: &Path, active: &ActiveTx) {

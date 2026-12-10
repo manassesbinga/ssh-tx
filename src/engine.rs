@@ -1,24 +1,32 @@
 use crate::policy::{
-    render_socket_port_dropin, validate_authorized_keys_content,
-    validate_authorized_keys_path_lexical, validate_sshd_path_lexical, SOCKET_PORT_DROPIN_LOGICAL,
+    line_diff, lint_nft_content, lint_sshd_content, lint_ufw_content, render_socket_port_dropin,
+    rewrite_include_dir, validate_authorized_keys_content, validate_authorized_keys_path_lexical,
+    validate_firewall_path_lexical, validate_sshd_path_lexical, FirewallBackend, NFT_DROPIN_DIR,
+    NFT_MAIN_CONF, SOCKET_PORT_DROPIN_LOGICAL,
 };
 use crate::protocol::{
     constant_time_eq, decode_change_content, random_hex, sha256_hex, ActivationMode, ApplyData,
     Change, ChangeAction, ErrorCode, ErrorDetail, InspectData, Request, Resource, Response,
-    TxState,
+    TxState, MAX_RESPONSE_BYTES,
 };
 use crate::state::{
-    archive_to_history, atomic_write_durable, cleanup_tx_dir, create_and_verify_snapshot,
-    estimate_snapshot_bytes, find_history, fsync_dir, move_to_recovery, now_unix_ms,
-    read_active_tx, remove_active_tx, resolve_target_path, restore_from_manifest,
-    verify_manifest_integrity, write_active_tx, ActiveTx, HistoryRecord, TargetRoots,
-    WatchdogCoordinator,
+    append_audit, archive_to_history, atomic_write_durable, cleanup_tx_dir, collect_sshd_files,
+    create_and_verify_snapshot, estimate_snapshot_bytes, find_history, fsync_dir, move_to_recovery,
+    now_unix_ms, read_active_tx, read_audit_tail, read_runtime_snapshot, remove_active_tx,
+    resolve_target_path, restore_from_manifest, verify_manifest_integrity, write_active_tx,
+    write_runtime_snapshot, ActiveTx, AuditRecord, HistoryRecord, TargetRoots, WatchdogCoordinator,
 };
+use serde_json::{json, Value};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Linux user the Canary logs in as; used by the lockout lint.
+pub const BRIDGE_USER: &str = "sshtx";
+/// Total byte budget for dry-run diffs inside one framed response.
+const DRY_RUN_DIFF_BUDGET: usize = 24 * 1024;
 
 pub trait LockGuard: Send {}
 
@@ -43,6 +51,136 @@ pub trait SystemOps: Send + Sync + 'static {
         roots: &TargetRoots,
         target_user: &str,
     ) -> Result<InspectData, ErrorCode>;
+
+    // ---- v0.3+: firewall, dry-run and SELinux hooks. ----
+    // Default implementations are inert so test doubles only override what they exercise.
+
+    /// Returns a reason when `backend` cannot be managed safely right now
+    /// (e.g. nftables while firewalld owns the ruleset).
+    fn firewall_conflict(&self, _backend: FirewallBackend) -> Option<String> {
+        None
+    }
+    /// Captures the live ruleset before mutation (nftables: `nft list ruleset`).
+    fn firewall_runtime_snapshot(
+        &self,
+        _backend: FirewallBackend,
+    ) -> Result<Option<Vec<u8>>, ErrorCode> {
+        Ok(None)
+    }
+    /// Validates the on-disk configuration (nftables: `nft -c -f`).
+    fn firewall_validate(&self, _backend: FirewallBackend) -> bool {
+        true
+    }
+    /// Loads the on-disk configuration into the kernel / daemon.
+    fn firewall_apply(&self, _backend: FirewallBackend) -> bool {
+        true
+    }
+    /// Restores the runtime ruleset after files were restored from the snapshot.
+    fn firewall_restore(&self, _backend: FirewallBackend, _runtime: Option<&[u8]>) -> bool {
+        true
+    }
+    fn inspect_firewall(&self, _roots: &TargetRoots) -> Result<InspectData, ErrorCode> {
+        Err(ErrorCode::PathForbidden)
+    }
+    /// `sshd -t -f <staged>` plus effective ports from `sshd -T -f <staged>`; `None` if unavailable.
+    fn sshd_test_staged(&self, _main_config: &Path) -> Option<(bool, Vec<u16>)> {
+        None
+    }
+    /// Syntax-checks a staged firewall configuration; `None` if the backend has no offline check.
+    fn firewall_validate_staged(
+        &self,
+        _backend: FirewallBackend,
+        _staged_main: &Path,
+    ) -> Option<bool> {
+        None
+    }
+    /// Re-applies the default SELinux label to a written file (no-op without SELinux).
+    fn relabel(&self, _path: &Path) {}
+    fn selinux_enforcing(&self) -> bool {
+        false
+    }
+}
+
+/// Request metadata captured before dispatch, for the audit log.
+struct AuditCtx {
+    event: &'static str,
+    tx_id: Option<String>,
+    resource: Option<String>,
+    paths: Vec<String>,
+    dry_run: bool,
+    initiator: Option<String>,
+    peer: String,
+}
+
+impl AuditCtx {
+    fn from_request(req: &Request, peer: &str) -> Option<Self> {
+        let base = |event: &'static str, tx_id: &str| AuditCtx {
+            event,
+            tx_id: Some(tx_id.to_string()),
+            resource: None,
+            paths: Vec::new(),
+            dry_run: false,
+            initiator: None,
+            peer: peer.to_string(),
+        };
+        match req {
+            Request::Apply {
+                tx_id,
+                resource,
+                changes,
+                dry_run,
+                initiator,
+                ..
+            } => Some(AuditCtx {
+                event: "apply",
+                tx_id: Some(tx_id.clone()),
+                resource: Some(resource.as_str().to_string()),
+                paths: changes.iter().map(|c| c.path.clone()).collect(),
+                dry_run: *dry_run,
+                initiator: initiator.clone(),
+                peer: peer.to_string(),
+            }),
+            Request::Commit { tx_id, .. } => Some(base("commit", tx_id)),
+            Request::Rollback { tx_id, .. } => Some(base("rollback", tx_id)),
+            Request::Inspect { .. } | Request::Status { .. } | Request::Audit { .. } => None,
+        }
+    }
+
+    fn into_record(self, resp: &Response) -> AuditRecord {
+        AuditRecord {
+            ts_unix_ms: now_unix_ms(),
+            event: self.event.to_string(),
+            tx_id: self.tx_id,
+            resource: self.resource,
+            paths: self.paths,
+            dry_run: self.dry_run,
+            initiator: self.initiator,
+            peer: Some(self.peer),
+            ok: resp.ok,
+            state: resp.state,
+            error_code: resp.error.as_ref().map(|e| e.code),
+        }
+    }
+}
+
+/// Lists existing managed drop-ins (`<dir>/<stem><ext>`) under `roots.fs_root`, as logical paths.
+fn list_firewall_dropins(roots: &TargetRoots, dir_logical: &str) -> Vec<String> {
+    let dir = roots.fs_root.join(dir_logical.trim_start_matches('/'));
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                let logical = format!("{dir_logical}/{name}");
+                if validate_firewall_path_lexical(&logical).is_ok()
+                    && entry.file_type().is_ok_and(|t| t.is_file())
+                {
+                    out.push(logical);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 struct ExistingFileState {
@@ -204,9 +342,37 @@ impl<S: SystemOps> GuardianEngine<S> {
     pub fn handle_watchdog_expiry(&mut self, expired_tx_id: &str) {
         if let Ok(Some(active)) = read_active_tx(&self.state_dir) {
             if active.tx_id == expired_tx_id && active.state == TxState::PendingCommit {
-                let _ = self.execute_rollback(&active, None, false);
+                let (state, ok) = self.execute_rollback(&active, None, false);
+                self.audit_event("watchdog_rollback", &active, state, ok);
             }
         }
+    }
+
+    /// Appends one audit record; failures are reported on stderr but never block a transaction.
+    pub fn audit(&self, record: AuditRecord) {
+        if let Err(e) = append_audit(&self.state_dir, &record) {
+            eprintln!("warning: failed to append audit record: {e}");
+        }
+    }
+
+    fn audit_event(&self, event: &str, active: &ActiveTx, state: TxState, ok: bool) {
+        self.audit(AuditRecord {
+            ts_unix_ms: now_unix_ms(),
+            event: event.to_string(),
+            tx_id: Some(active.tx_id.clone()),
+            resource: Some(active.resource.as_str().to_string()),
+            paths: Vec::new(),
+            dry_run: false,
+            initiator: None,
+            peer: None,
+            ok,
+            state,
+            error_code: if ok {
+                None
+            } else {
+                Some(ErrorCode::RecoveryRequired)
+            },
+        });
     }
 
     /// Executes recovery/rollback for an in-flight transaction.
@@ -244,6 +410,31 @@ impl<S: SystemOps> GuardianEngine<S> {
             }
             move_to_recovery(&self.state_dir, &rb_tx);
             return (TxState::RecoveryRequired, false);
+        }
+
+        let manifest = verify_manifest_integrity(&tx_dir).ok();
+        if let Some(m) = &manifest {
+            for entry in m.files.iter().filter(|f| f.present) {
+                if let Ok(target) = resolve_target_path(&self.roots, &entry.path) {
+                    self.ops.relabel(&target);
+                }
+            }
+        }
+
+        if active.resource == Resource::Firewall && !is_boot {
+            // Boot recovery only restores files: the firewall service loads them after us.
+            let backend = manifest.as_ref().and_then(|m| {
+                m.files
+                    .iter()
+                    .find_map(|f| validate_firewall_path_lexical(&f.path).ok())
+            });
+            if let Some(b) = backend {
+                let runtime = read_runtime_snapshot(&tx_dir);
+                if !self.ops.firewall_restore(b, runtime.as_deref()) {
+                    move_to_recovery(&self.state_dir, &rb_tx);
+                    return (TxState::RecoveryRequired, false);
+                }
+            }
         }
 
         if active.resource == Resource::Sshd {
@@ -345,7 +536,13 @@ impl<S: SystemOps> GuardianEngine<S> {
             | TxState::Applying
             | TxState::PendingCommit
             | TxState::RollingBack => {
-                let (final_state, _) = self.execute_rollback(&active, None, is_boot);
+                let (final_state, ok) = self.execute_rollback(&active, None, is_boot);
+                let event = if is_boot {
+                    "boot_recovery_rollback"
+                } else {
+                    "startup_recovery_rollback"
+                };
+                self.audit_event(event, &active, final_state, ok);
                 if final_state == TxState::RecoveryRequired {
                     return Err("RECOVERY_REQUIRED".to_string());
                 }
@@ -359,6 +556,16 @@ impl<S: SystemOps> GuardianEngine<S> {
         req: Request,
         peer_session_id: &str,
     ) -> Response {
+        let audit_ctx = AuditCtx::from_request(&req, peer_session_id);
+        let resp = Self::dispatch(shared, req, peer_session_id);
+        if let Some(ctx) = audit_ctx {
+            let engine = shared.lock().unwrap_or_else(|e| e.into_inner());
+            engine.audit(ctx.into_record(&resp));
+        }
+        resp
+    }
+
+    fn dispatch(shared: &Arc<Mutex<Self>>, req: Request, peer_session_id: &str) -> Response {
         match req {
             Request::Inspect {
                 resource,
@@ -367,6 +574,20 @@ impl<S: SystemOps> GuardianEngine<S> {
             } => {
                 let engine = shared.lock().unwrap_or_else(|e| e.into_inner());
                 engine.handle_inspect(resource, target_user)
+            }
+            Request::Audit { limit, .. } => {
+                let engine = shared.lock().unwrap_or_else(|e| e.into_inner());
+                engine.handle_audit(limit as usize)
+            }
+            Request::Apply {
+                resource,
+                tx_id,
+                changes,
+                dry_run: true,
+                ..
+            } => {
+                let engine = shared.lock().unwrap_or_else(|e| e.into_inner());
+                engine.handle_dry_run(resource, tx_id, changes)
             }
             Request::Apply {
                 resource,
@@ -432,6 +653,10 @@ impl<S: SystemOps> GuardianEngine<S> {
                     .inspect_authorized_keys(&self.roots, user)
                     .map_err(|code| (code, format!("inspect authorized_keys failed for {user}")))
             }
+            Resource::Firewall => self
+                .ops
+                .inspect_firewall(&self.roots)
+                .map_err(|code| (code, "inspect firewall failed".to_string())),
         };
         match inspect_res {
             Ok(data) => {
@@ -564,12 +789,31 @@ impl<S: SystemOps> GuardianEngine<S> {
         let (activation_mode, service_unit) = self.ops.detect_activation_mode();
         let mut prepared_modes: Vec<PreparedChange> = Vec::with_capacity(changes.len());
 
+        let fw_backend = if resource == Resource::Firewall {
+            match self.resolve_firewall_backend(&changes) {
+                Ok(b) => Some(b),
+                Err((code, msg)) => {
+                    return Response::err(
+                        Some("apply"),
+                        Some(tx_id),
+                        TxState::Idle,
+                        false,
+                        code,
+                        msg,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
         for ch in &changes {
             let path_res = match resource {
                 Resource::Sshd => validate_sshd_path_lexical(&ch.path),
                 Resource::AuthorizedKeys => {
                     validate_authorized_keys_path_lexical(&ch.path).map(|_| ())
                 }
+                Resource::Firewall => validate_firewall_path_lexical(&ch.path).map(|_| ()),
             };
             if let Err(code) = path_res {
                 return Response::err(
@@ -795,6 +1039,28 @@ impl<S: SystemOps> GuardianEngine<S> {
             );
         }
 
+        if let Some(backend) = fw_backend {
+            let snap = self.ops.firewall_runtime_snapshot(backend);
+            let failure = match snap {
+                Ok(Some(bytes)) => write_runtime_snapshot(&self.state_dir, &tx_id, &bytes)
+                    .err()
+                    .map(|_| ErrorCode::SnapshotCorrupted),
+                Ok(None) => None,
+                Err(code) => Some(code),
+            };
+            if let Some(code) = failure {
+                cleanup_tx_dir(&self.state_dir, &tx_id);
+                return Response::err(
+                    Some("apply"),
+                    Some(tx_id),
+                    TxState::Idle,
+                    false,
+                    code,
+                    "failed to capture the live firewall ruleset before mutation.",
+                );
+            }
+        }
+
         let commit_token = match random_hex(32) {
             Ok(t) => t,
             Err(code) => {
@@ -934,6 +1200,7 @@ impl<S: SystemOps> GuardianEngine<S> {
                             "failed writing target config file.",
                         );
                     }
+                    self.ops.relabel(&target);
                     mutated_any = true;
                 }
                 ChangeAction::Delete => {
@@ -998,7 +1265,8 @@ impl<S: SystemOps> GuardianEngine<S> {
                                 text.as_bytes(),
                                 Some(0o644),
                                 Some((0, 0)),
-                            ),
+                            )
+                            .inspect(|_| self.ops.relabel(&dropin_target)),
                             None => match fs::remove_file(&dropin_target) {
                                 Ok(()) => {
                                     if let Some(parent) = dropin_target.parent() {
@@ -1035,6 +1303,43 @@ impl<S: SystemOps> GuardianEngine<S> {
                 active.socket_dropin_touched,
                 false,
             ) {
+                let selinux_hint = self.ops.selinux_enforcing();
+                let (st, _) =
+                    self.execute_rollback(&active, Some(ErrorCode::HealthcheckFailed), false);
+                let mut msg =
+                    "sshd reload or listener check failed; previous configuration was restored."
+                        .to_string();
+                if selinux_hint {
+                    msg.push_str(" SELinux is enforcing: a new Port must be labeled first (semanage port -a -t ssh_port_t -p tcp <port>).");
+                }
+                return Response::err(
+                    Some("apply"),
+                    Some(tx_id),
+                    st,
+                    false,
+                    ErrorCode::HealthcheckFailed,
+                    msg,
+                );
+            }
+        }
+
+        if let Some(backend) = fw_backend {
+            if !self.ops.firewall_validate(backend) {
+                let (st, _) =
+                    self.execute_rollback(&active, Some(ErrorCode::ValidationFailed), false);
+                return Response::err(
+                    Some("apply"),
+                    Some(tx_id),
+                    st,
+                    false,
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "{} configuration failed validation; previous configuration was restored.",
+                        backend.as_str()
+                    ),
+                );
+            }
+            if !self.ops.firewall_apply(backend) {
                 let (st, _) =
                     self.execute_rollback(&active, Some(ErrorCode::HealthcheckFailed), false);
                 return Response::err(
@@ -1043,7 +1348,10 @@ impl<S: SystemOps> GuardianEngine<S> {
                     st,
                     false,
                     ErrorCode::HealthcheckFailed,
-                    "sshd reload or listener check failed; previous configuration was restored.",
+                    format!(
+                        "loading the {} ruleset failed; previous ruleset was restored.",
+                        backend.as_str()
+                    ),
                 );
             }
         }
@@ -1277,6 +1585,474 @@ impl<S: SystemOps> GuardianEngine<S> {
                 })
             },
         }
+    }
+
+    fn current_state(&self) -> TxState {
+        match read_active_tx(&self.state_dir) {
+            Ok(Some(a)) => a.state,
+            Ok(None) => TxState::Idle,
+            Err(_) => TxState::RecoveryRequired,
+        }
+    }
+
+    /// All changes of one firewall transaction must target the same backend, and that backend
+    /// must not be fighting another firewall manager.
+    fn resolve_firewall_backend(
+        &self,
+        changes: &[Change],
+    ) -> Result<FirewallBackend, (ErrorCode, String)> {
+        let mut backend: Option<FirewallBackend> = None;
+        for ch in changes {
+            let b = validate_firewall_path_lexical(&ch.path)
+                .map_err(|c| (c, format!("path rejected: {}", ch.path)))?;
+            match backend {
+                None => backend = Some(b),
+                Some(prev) if prev != b => {
+                    return Err((
+                        ErrorCode::ProtocolInvalid,
+                        format!(
+                            "one transaction cannot mix firewall backends ({} and {}).",
+                            prev.as_str(),
+                            b.as_str()
+                        ),
+                    ))
+                }
+                _ => {}
+            }
+        }
+        let b = backend.ok_or((
+            ErrorCode::ProtocolInvalid,
+            "no firewall changes supplied.".to_string(),
+        ))?;
+        if let Some(reason) = self.ops.firewall_conflict(b) {
+            return Err((ErrorCode::FirewallBackendConflict, reason));
+        }
+        Ok(b)
+    }
+
+    fn handle_audit(&self, limit: usize) -> Response {
+        let mut records = read_audit_tail(&self.state_dir, limit);
+        let state = self.current_state();
+        loop {
+            let resp = Response {
+                version: 1,
+                ok: true,
+                op: Some("audit".to_string()),
+                tx_id: None,
+                state,
+                service_health_ok: true,
+                ssh_access_verified: false,
+                data: Some(json!({ "records": records })),
+                error: None,
+            };
+            if resp.to_json_line().len() < MAX_RESPONSE_BYTES || records.is_empty() {
+                return resp;
+            }
+            records.remove(0);
+        }
+    }
+
+    /// Per-change checks shared by dry-run: path policy, filesystem safety, optimistic
+    /// precondition, payload decoding and authorized_keys syntax. Returns (current, new) bytes.
+    #[allow(clippy::type_complexity)]
+    fn dry_run_check_change(
+        &self,
+        resource: Resource,
+        ch: &Change,
+    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), (ErrorCode, String)> {
+        let lexical = match resource {
+            Resource::Sshd => validate_sshd_path_lexical(&ch.path),
+            Resource::AuthorizedKeys => validate_authorized_keys_path_lexical(&ch.path).map(|_| ()),
+            Resource::Firewall => validate_firewall_path_lexical(&ch.path).map(|_| ()),
+        };
+        lexical.map_err(|c| (c, format!("path rejected: {}", ch.path)))?;
+        self.ops
+            .validate_path_fs(&self.roots, &ch.path)
+            .map_err(|c| (c, format!("filesystem path validation failed: {}", ch.path)))?;
+        let existing = read_existing_file_state(&self.roots, &ch.path)
+            .map_err(|c| (c, format!("failed inspecting {}", ch.path)))?;
+        verify_expected_sha(existing.bytes.as_deref(), ch.expected_sha256.as_deref()).map_err(
+            |c| {
+                let actual = existing
+                    .bytes
+                    .as_deref()
+                    .map(sha256_hex)
+                    .unwrap_or_else(|| "null (file absent)".to_string());
+                (
+                    c,
+                    format!(
+                        "precondition sha256 mismatch for {} (current: {actual})",
+                        ch.path
+                    ),
+                )
+            },
+        )?;
+        let new_bytes = decode_change_content(ch)
+            .map_err(|c| (c, "invalid content_base64 payload".to_string()))?;
+        if resource == Resource::AuthorizedKeys {
+            let user = validate_authorized_keys_path_lexical(&ch.path)
+                .map_err(|c| (c, format!("path rejected: {}", ch.path)))?;
+            self.ops
+                .lookup_user_owner(&user)
+                .map_err(|c| (c, format!("unknown linux user '{user}'")))?;
+            let text = new_bytes
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .ok_or((
+                    ErrorCode::ValidationFailed,
+                    "authorized_keys payload must be valid UTF-8.".to_string(),
+                ))?;
+            validate_authorized_keys_content(text, user == BRIDGE_USER).map_err(|c| {
+                (
+                    c,
+                    format!("invalid authorized_keys syntax or forced-command policy for {user}."),
+                )
+            })?;
+        }
+        Ok((existing.bytes, new_bytes))
+    }
+
+    fn dry_run_stage_dir(&self, tx_id: &str) -> PathBuf {
+        self.state_dir.join("dryrun").join(tx_id)
+    }
+
+    /// Stages current sshd files plus the proposed changes and runs `sshd -t -f <staged>`.
+    fn dry_run_sshd_syntax(
+        &self,
+        tx_id: &str,
+        staged: &[(String, Option<Vec<u8>>)],
+    ) -> io::Result<Option<(bool, Vec<u16>)>> {
+        let stage = self.dry_run_stage_dir(tx_id);
+        let _ = fs::remove_dir_all(&stage);
+        let result = (|| {
+            let dropin_dir = stage.join("sshd_config.d");
+            fs::create_dir_all(&dropin_dir)?;
+            let mut contents: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+            for (logical, path) in collect_sshd_files(&self.roots.etc_ssh_dir)? {
+                if let Ok(b) = fs::read(&path) {
+                    contents.insert(logical, b);
+                }
+            }
+            for (logical, new) in staged {
+                match new {
+                    Some(b) => {
+                        contents.insert(logical.clone(), b.clone());
+                    }
+                    None => {
+                        contents.remove(logical);
+                    }
+                }
+            }
+            let staged_dropin = dropin_dir.to_string_lossy().to_string();
+            let mut main = None;
+            for (logical, bytes) in &contents {
+                if logical == "/etc/ssh/sshd_config" {
+                    let text = String::from_utf8_lossy(bytes);
+                    let p = stage.join("sshd_config");
+                    fs::write(
+                        &p,
+                        rewrite_include_dir(&text, "/etc/ssh/sshd_config.d", &staged_dropin),
+                    )?;
+                    main = Some(p);
+                } else if let Some(name) = logical.strip_prefix("/etc/ssh/sshd_config.d/") {
+                    fs::write(dropin_dir.join(name), bytes)?;
+                }
+            }
+            Ok(main.and_then(|m| self.ops.sshd_test_staged(&m)))
+        })();
+        let _ = fs::remove_dir_all(&stage);
+        result
+    }
+
+    /// Stages `/etc/nftables.conf` + `/etc/nftables.d/*.nft` with the proposed changes and runs `nft -c`.
+    fn dry_run_nft_syntax(
+        &self,
+        tx_id: &str,
+        staged: &[(String, Option<Vec<u8>>)],
+    ) -> io::Result<Option<bool>> {
+        let stage = self.dry_run_stage_dir(tx_id);
+        let _ = fs::remove_dir_all(&stage);
+        let result = (|| {
+            let dropin_dir = stage.join("nftables.d");
+            fs::create_dir_all(&dropin_dir)?;
+            let mut contents: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+            let mut current = list_firewall_dropins(&self.roots, NFT_DROPIN_DIR);
+            current.push(NFT_MAIN_CONF.to_string());
+            for logical in current {
+                if let Ok(p) = resolve_target_path(&self.roots, &logical) {
+                    if let Ok(b) = fs::read(p) {
+                        contents.insert(logical, b);
+                    }
+                }
+            }
+            for (logical, new) in staged {
+                match new {
+                    Some(b) => {
+                        contents.insert(logical.clone(), b.clone());
+                    }
+                    None => {
+                        contents.remove(logical);
+                    }
+                }
+            }
+            let staged_dropin = dropin_dir.to_string_lossy().to_string();
+            let mut main = None;
+            for (logical, bytes) in &contents {
+                let text = String::from_utf8_lossy(bytes);
+                let rewritten = rewrite_include_dir(&text, NFT_DROPIN_DIR, &staged_dropin);
+                if logical == NFT_MAIN_CONF {
+                    let p = stage.join("nftables.conf");
+                    fs::write(&p, rewritten)?;
+                    main = Some(p);
+                } else if let Some(name) = logical
+                    .strip_prefix(NFT_DROPIN_DIR)
+                    .and_then(|r| r.strip_prefix('/'))
+                {
+                    fs::write(dropin_dir.join(name), rewritten)?;
+                }
+            }
+            Ok(main.and_then(|m| {
+                self.ops
+                    .firewall_validate_staged(FirewallBackend::Nftables, &m)
+            }))
+        })();
+        let _ = fs::remove_dir_all(&stage);
+        result
+    }
+
+    /// `apply` with `dry_run: true`: runs every check a real apply would, plus staged syntax
+    /// validation and the lockout lint, and returns diffs. Never mutates managed files.
+    fn handle_dry_run(&self, resource: Resource, tx_id: String, changes: Vec<Change>) -> Response {
+        fn check(name: &str, status: &str, detail: impl Into<String>) -> Value {
+            json!({ "name": name, "status": status, "detail": detail.into() })
+        }
+        let state = self.current_state();
+        let mut checks: Vec<Value> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut files: Vec<Value> = Vec::new();
+        let mut failure: Option<(ErrorCode, String)> = None;
+
+        if state != TxState::Idle {
+            warnings.push(format!(
+                "server reports state {}: a real apply is refused until that transaction finishes.",
+                state.as_str()
+            ));
+        }
+
+        let fw_backend = if resource == Resource::Firewall {
+            match self.resolve_firewall_backend(&changes) {
+                Ok(b) => {
+                    checks.push(check(
+                        "backend",
+                        "pass",
+                        format!("{} (no conflicting firewall manager)", b.as_str()),
+                    ));
+                    Some(b)
+                }
+                Err((code, msg)) => {
+                    checks.push(check("backend", "fail", msg.clone()));
+                    failure = Some((code, msg));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let ssh_ports = self.ops.effective_ports();
+        let per_file_budget = DRY_RUN_DIFF_BUDGET / changes.len().max(1);
+        let mut staged: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+
+        if failure.is_none() {
+            for ch in &changes {
+                match self.dry_run_check_change(resource, ch) {
+                    Ok((old, new)) => {
+                        let old_text = old
+                            .as_deref()
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_default();
+                        let new_text = new
+                            .as_deref()
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_default();
+                        if new.is_some() {
+                            let lint = match (resource, fw_backend) {
+                                (Resource::Sshd, _) => lint_sshd_content(&new_text, BRIDGE_USER),
+                                (Resource::Firewall, Some(FirewallBackend::Nftables)) => {
+                                    lint_nft_content(&new_text, &ssh_ports)
+                                }
+                                (Resource::Firewall, Some(FirewallBackend::Ufw)) => {
+                                    lint_ufw_content(&new_text, &ssh_ports)
+                                }
+                                _ => Vec::new(),
+                            };
+                            warnings.extend(lint.into_iter().map(|w| format!("{}: {w}", ch.path)));
+                        }
+                        if resource == Resource::AuthorizedKeys {
+                            let count = |t: &str| {
+                                t.lines()
+                                    .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+                                    .count()
+                            };
+                            let (before, after) = (count(&old_text), count(&new_text));
+                            if after < before {
+                                warnings.push(format!(
+                                    "{}: key count drops from {before} to {after}; removed keys lose access on commit.",
+                                    ch.path
+                                ));
+                            }
+                        }
+                        files.push(json!({
+                            "path": ch.path,
+                            "action": ch.action,
+                            "current_sha256": old.as_deref().map(sha256_hex),
+                            "new_sha256": new.as_deref().map(sha256_hex),
+                            "changed": old != new,
+                            "diff": line_diff(&old_text, &new_text, per_file_budget),
+                        }));
+                        staged.push((ch.path.clone(), new));
+                    }
+                    Err((code, msg)) => {
+                        checks.push(check("preconditions", "fail", msg.clone()));
+                        failure = Some((code, msg));
+                        break;
+                    }
+                }
+            }
+            if failure.is_none() {
+                checks.push(check(
+                    "preconditions",
+                    "pass",
+                    format!(
+                        "{} change(s): paths allowed, filesystem safe, expected_sha256 matches",
+                        changes.len()
+                    ),
+                ));
+            }
+        }
+
+        if failure.is_none() {
+            match resource {
+                Resource::Sshd => match self.dry_run_sshd_syntax(&tx_id, &staged) {
+                    Ok(Some((true, ports))) => {
+                        checks.push(check(
+                            "syntax",
+                            "pass",
+                            "sshd -t accepted the staged configuration",
+                        ));
+                        if ports != ssh_ports {
+                            warnings.push(format!(
+                                "effective sshd ports change from {ssh_ports:?} to {ports:?}: apply with --verify-port {}.",
+                                ports.first().copied().unwrap_or(22)
+                            ));
+                        }
+                    }
+                    Ok(Some((false, _))) => {
+                        let msg = "sshd -t rejected the staged configuration".to_string();
+                        checks.push(check("syntax", "fail", msg.clone()));
+                        failure = Some((ErrorCode::ValidationFailed, msg));
+                    }
+                    Ok(None) => checks.push(check(
+                        "syntax",
+                        "skip",
+                        "staged sshd -t not available on this host",
+                    )),
+                    Err(e) => checks.push(check(
+                        "syntax",
+                        "skip",
+                        format!("could not stage configuration: {e}"),
+                    )),
+                },
+                Resource::Firewall => match fw_backend {
+                    Some(FirewallBackend::Nftables) => {
+                        match self.dry_run_nft_syntax(&tx_id, &staged) {
+                            Ok(Some(true)) => checks.push(check(
+                                "syntax",
+                                "pass",
+                                "nft -c accepted the staged ruleset",
+                            )),
+                            Ok(Some(false)) => {
+                                let msg = "nft -c rejected the staged ruleset".to_string();
+                                checks.push(check("syntax", "fail", msg.clone()));
+                                failure = Some((ErrorCode::ValidationFailed, msg));
+                            }
+                            Ok(None) => checks.push(check(
+                                "syntax",
+                                "skip",
+                                "nft -c not available or /etc/nftables.conf missing",
+                            )),
+                            Err(e) => checks.push(check(
+                                "syntax",
+                                "skip",
+                                format!("could not stage ruleset: {e}"),
+                            )),
+                        }
+                    }
+                    Some(b) => checks.push(check(
+                        "syntax",
+                        "skip",
+                        format!(
+                            "{} has no offline check; rules are validated on reload during apply",
+                            b.as_str()
+                        ),
+                    )),
+                    None => {}
+                },
+                Resource::AuthorizedKeys => checks.push(check(
+                    "syntax",
+                    "pass",
+                    "OpenSSH key syntax and forced-command policy accepted",
+                )),
+            }
+        }
+
+        let would_apply = failure.is_none();
+        let mut data = json!({
+            "dry_run": true,
+            "resource": resource.as_str(),
+            "backend": fw_backend.map(|b| b.as_str()),
+            "would_apply": would_apply,
+            "files": files,
+            "checks": checks,
+            "warnings": warnings,
+            "note": "Nothing was changed. A real apply also proves access with a fresh Canary SSH login before committing."
+        });
+
+        let build = |data: Value| match &failure {
+            None => Response {
+                version: 1,
+                ok: true,
+                op: Some("apply".to_string()),
+                tx_id: Some(tx_id.clone()),
+                state,
+                service_health_ok: true,
+                ssh_access_verified: false,
+                data: Some(data),
+                error: None,
+            },
+            Some((code, msg)) => {
+                let mut r = Response::err(
+                    Some("apply"),
+                    Some(tx_id.clone()),
+                    state,
+                    false,
+                    *code,
+                    format!("dry-run: {msg}"),
+                );
+                r.data = Some(data);
+                r
+            }
+        };
+        let resp = build(data.clone());
+        if resp.to_json_line().len() < MAX_RESPONSE_BYTES {
+            return resp;
+        }
+        if let Some(arr) = data.get_mut("files").and_then(|f| f.as_array_mut()) {
+            for f in arr {
+                f["diff"] = json!("(diff omitted: response too large)");
+            }
+        }
+        build(data)
     }
 
     fn handle_status(&self, tx_id: String) -> Response {
