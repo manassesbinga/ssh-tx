@@ -31,9 +31,16 @@ The core engine — transactions, snapshots, server-side watchdog, Canary verifi
 - RHEL / Fedora / Rocky / Alma code paths: `sshd.service`, SELinux `restorecon`, `firewalld`
 - **Still open:** run the E2E suite on a real RHEL-family VM and Debian 12
 
+## v0.5.0 — Lower the first-run friction (done)
+
+- `expected_sha256` optional (CLI, `--changes-json`, MCP): read from a fresh `inspect` just before the apply
+- One-command install and uninstall: `deploy/get.sh` (deb / rpm / tarball, checksum-verified)
+- `~/` expansion in `hosts.json`
+- Verified on a real host (Ubuntu 24.04): install, uninstall, purge, tarball install, auto-sha over CLI and MCP
+
 ## Validation gate (before any paid offering)
 
-After v0.4.0 ships and is announced (demo videos in `docs/videos/`), measure demand for **6–8 weeks** before building commercial features. Signals we look for:
+After v0.5.0 ships and is announced (demo videos in `docs/videos/`), measure demand for **6–8 weeks** before building commercial features. Signals we look for:
 
 - Steady external adoption (stars, installs, release downloads)
 - Issues and pull requests from people outside the project

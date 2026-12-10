@@ -97,12 +97,12 @@ It refuses while a transaction is still open (stopping the guardian would leave 
 change with no watchdog); wait for it, or pass `--force`. Changes that were already committed
 stay in place: your sshd configuration and firewall rules are never touched.
 
-**Packages (v0.4)** — Debian/Ubuntu and RHEL/Fedora/Rocky/Alma, from the
+**Packages** — Debian/Ubuntu and RHEL/Fedora/Rocky/Alma, from the
 [releases page](https://github.com/manassesbinga/ssh-tx/releases):
 
 ```bash
-sudo apt install ./ssh-tx_0.4.0-1_amd64.deb        # Debian / Ubuntu
-sudo dnf install ./ssh-tx-0.4.0-1.x86_64.rpm       # RHEL / Fedora / Rocky / Alma
+sudo apt install ./ssh-tx_0.5.0-1_amd64.deb        # Debian / Ubuntu
+sudo dnf install ./ssh-tx-0.5.0-1.x86_64.rpm       # RHEL / Fedora / Rocky / Alma
 
 # Authorize the client key that will drive transactions:
 sudo ssh-tx-guardian --authorize-key /path/to/client_ed25519.pub

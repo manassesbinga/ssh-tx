@@ -1,6 +1,6 @@
 [package]
 name = "ssh-tx"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Transactional sshd and firewall changes with server-side watchdog auto-rollback, Canary SSH verification, and native MCP server."
 license = "MIT"
