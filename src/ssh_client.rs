@@ -51,11 +51,138 @@ pub struct ApplyOptions {
     pub wait_for_watchdog: bool,
 }
 
+/// A change as written by a person or an agent. Unlike the wire [`Change`],
+/// `expected_sha256` may be left out: [`resolve_changes`] then reads the current sha256 from a
+/// fresh `inspect` right before the apply. An explicit value (`"<hex>"` or `null`) is kept as is.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeInput {
+    pub path: String,
+    pub action: crate::protocol::ChangeAction,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    /// `None` = not given (auto), `Some(None)` = explicit `null` (file must not exist).
+    #[serde(default, deserialize_with = "given_or_null")]
+    pub expected_sha256: Option<Option<String>>,
+}
+
+fn given_or_null<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(d).map(Some)
+}
+
+/// `/root/.ssh/authorized_keys` → `root`, `/home/<u>/.ssh/authorized_keys` → `<u>`.
+fn authorized_keys_user(path: &str) -> Option<String> {
+    if path == "/root/.ssh/authorized_keys" {
+        return Some("root".to_string());
+    }
+    let user = path
+        .strip_prefix("/home/")?
+        .strip_suffix("/.ssh/authorized_keys")?;
+    (!user.is_empty() && !user.contains('/')).then(|| user.to_string())
+}
+
+/// sha256 of every file the host reports for `resource` (absent files map to `None`).
+fn current_hashes(
+    profile: &HostProfile,
+    resource: Resource,
+    target_user: Option<String>,
+) -> Result<HashMap<String, Option<String>>, ErrorDetail> {
+    let resp = inspect_resource(profile, resource, target_user)?;
+    if !resp.ok {
+        return Err(resp.error.unwrap_or(ErrorDetail {
+            code: ErrorCode::HealthcheckFailed,
+            message: "inspect failed while resolving expected_sha256".to_string(),
+        }));
+    }
+    let mut out = HashMap::new();
+    if let Some(files) = resp
+        .data
+        .as_ref()
+        .and_then(|d| d.get("files"))
+        .and_then(|f| f.as_array())
+    {
+        for f in files {
+            if let Some(path) = f.get("path").and_then(|p| p.as_str()) {
+                let sha = f
+                    .get("sha256")
+                    .and_then(|s| s.as_str())
+                    .filter(|_| f.get("present").and_then(|p| p.as_bool()) == Some(true))
+                    .map(str::to_string);
+                out.insert(path.to_string(), sha);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Turns [`ChangeInput`]s into wire [`Change`]s, filling every missing `expected_sha256` from a
+/// fresh `inspect` (one per resource, or per user for `authorized_keys`). A file the host does
+/// not report is treated as new (`null`); if it does exist, the guardian still refuses the
+/// apply with `PRECONDITION_FAILED`, so nothing is ever overwritten blind.
+pub fn resolve_changes(
+    profile: &HostProfile,
+    resource: Resource,
+    inputs: Vec<ChangeInput>,
+) -> Result<Vec<Change>, ErrorDetail> {
+    let mut cache: HashMap<Option<String>, HashMap<String, Option<String>>> = HashMap::new();
+    let mut out = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let expected_sha256 = match input.expected_sha256 {
+            Some(explicit) => explicit,
+            None => {
+                let user = if resource == Resource::AuthorizedKeys {
+                    Some(
+                        authorized_keys_user(&input.path).ok_or_else(|| ErrorDetail {
+                            code: ErrorCode::PathForbidden,
+                            message: format!("not an authorized_keys path: {}", input.path),
+                        })?,
+                    )
+                } else {
+                    None
+                };
+                if !cache.contains_key(&user) {
+                    let hashes = current_hashes(profile, resource, user.clone())?;
+                    cache.insert(user.clone(), hashes);
+                }
+                cache[&user].get(&input.path).cloned().flatten()
+            }
+        };
+        out.push(Change {
+            path: input.path,
+            action: input.action,
+            content_base64: input.content_base64,
+            expected_sha256,
+        });
+    }
+    Ok(out)
+}
+
 pub fn load_hosts_config(path: &Path) -> Result<HashMap<String, HostProfile>, String> {
     let content = fs::read_to_string(path)
         .map_err(|e| format!("failed to read hosts file {}: {e}", path.display()))?;
-    serde_json::from_str(&content)
-        .map_err(|e| format!("failed to parse hosts file {}: {e}", path.display()))
+    let mut hosts: HashMap<String, HostProfile> = serde_json::from_str(&content)
+        .map_err(|e| format!("failed to parse hosts file {}: {e}", path.display()))?;
+    for p in hosts.values_mut() {
+        p.known_hosts_file = expand_tilde(&p.known_hosts_file);
+        p.identity_file = p.identity_file.as_deref().map(expand_tilde);
+    }
+    Ok(hosts)
+}
+
+/// `~/x` → `$HOME/x` (or `%USERPROFILE%\x`); anything else is returned unchanged.
+pub fn expand_tilde(path: &str) -> String {
+    let rest = match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        Some(r) => r,
+        None if path == "~" => "",
+        None => return path.to_string(),
+    };
+    match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        Some(home) => Path::new(&home).join(rest).to_string_lossy().into_owned(),
+        None => path.to_string(),
+    }
 }
 
 pub fn build_ssh_args(profile: &HostProfile, canary: bool) -> Vec<String> {
@@ -560,5 +687,59 @@ fn apply_transaction_inner(
             error: Some(err),
             data: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod change_input_tests {
+    use super::*;
+
+    #[test]
+    fn expected_sha256_missing_null_or_given() {
+        let missing: ChangeInput =
+            serde_json::from_str(r#"{"path":"/etc/nftables.conf","action":"delete"}"#).unwrap();
+        assert_eq!(missing.expected_sha256, None);
+        let null: ChangeInput = serde_json::from_str(
+            r#"{"path":"/etc/nftables.conf","action":"delete","expected_sha256":null}"#,
+        )
+        .unwrap();
+        assert_eq!(null.expected_sha256, Some(None));
+        let given: ChangeInput = serde_json::from_str(
+            r#"{"path":"/etc/nftables.conf","action":"delete","expected_sha256":"ab"}"#,
+        )
+        .unwrap();
+        assert_eq!(given.expected_sha256, Some(Some("ab".to_string())));
+        assert!(serde_json::from_str::<ChangeInput>(
+            r#"{"path":"/x","action":"delete","extra":1}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn authorized_keys_user_from_path() {
+        assert_eq!(
+            authorized_keys_user("/root/.ssh/authorized_keys").as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            authorized_keys_user("/home/ops/.ssh/authorized_keys").as_deref(),
+            Some("ops")
+        );
+        assert_eq!(authorized_keys_user("/home/a/b/.ssh/authorized_keys"), None);
+        assert_eq!(authorized_keys_user("/home//.ssh/authorized_keys"), None);
+        assert_eq!(authorized_keys_user("/etc/passwd"), None);
+    }
+
+    #[test]
+    fn tilde_expansion() {
+        assert_eq!(expand_tilde("/abs/known_hosts"), "/abs/known_hosts");
+        assert_eq!(expand_tilde("~user/x"), "~user/x");
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .unwrap();
+        assert_eq!(
+            expand_tilde("~/.ssh/kh"),
+            Path::new(&home).join(".ssh/kh").to_string_lossy()
+        );
     }
 }

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **`expected_sha256` is optional** in `ssh-tx apply`, `--changes-json` and the MCP apply
+  tools. When omitted, the client runs an `inspect` right before the apply and uses the sha256
+  the host reports (or `null` for a file it does not list). The guardian and the wire protocol
+  are unchanged, so a file that appears in between still fails with `PRECONDITION_FAILED`.
+  Pass the value explicitly to also catch edits made since you last looked at the file.
+- **One-command server install**: `deploy/get.sh` picks the `.deb`, `.rpm` or static tarball
+  for the host, verifies it against `SHA256SUMS.txt`, authorizes the client key (`--key` /
+  `--key-file`) and prints the `known_hosts` line and `hosts.json` entry for the client.
+- `hosts.json`: `~/` in `known_hosts_file` and `identity_file` is expanded.
+
 ## v0.4.0 — 2026-12-10
 
 ### Added

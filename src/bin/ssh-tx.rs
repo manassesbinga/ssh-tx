@@ -7,8 +7,8 @@ use ssh_tx::protocol::{
     DEFAULT_TIMEOUT_SECONDS, MAX_AUDIT_LIMIT,
 };
 use ssh_tx::ssh_client::{
-    apply_transaction_with, audit_log, inspect_resource, load_hosts_config, rollback_tx, status_tx,
-    ApplyOptions, ApplySummary, CanaryOverrides, HostProfile,
+    apply_transaction_with, audit_log, inspect_resource, load_hosts_config, resolve_changes,
+    rollback_tx, status_tx, ApplyOptions, ApplySummary, CanaryOverrides, ChangeInput, HostProfile,
 };
 use std::collections::HashMap;
 use std::env;
@@ -37,7 +37,7 @@ fn usage_and_exit(code: i32) -> ! {
 Usage:
   ssh-tx inspect <host> [--resource sshd|authorized-keys|firewall] [--user <name>]
   ssh-tx apply <host> [--resource sshd|authorized-keys|firewall] --file <remote_path>
-               (--content-file <local_path> | --delete) --expected-sha256 <hex|null>
+               (--content-file <local_path> | --delete) [--expected-sha256 <hex|null>]
                [--timeout <15..120>] [--verify-port <u16>] [--verify-identity <path>]
                [--dry-run] [--wait]
   ssh-tx apply <host> [--resource ...] --changes-json <path> [same options]
@@ -53,7 +53,11 @@ Host selection (every command):
 Output:
   --format json|text    (default: json, or $SSH_TX_FORMAT)
   --dry-run             validate + diff + lockout lint; never changes the host
-  --wait                if the Canary fails, wait for the server watchdog and report the final state",
+  --wait                if the Canary fails, wait for the server watchdog and report the final state
+
+expected_sha256: omit it and the client reads the current sha256 just before applying.
+  Pass it explicitly (or null for \"must not exist\") to also catch edits made since you
+  last looked at the file.",
         env!("CARGO_PKG_VERSION")
     );
     process::exit(code);
@@ -619,7 +623,9 @@ fn main() {
                 i += 1;
             }
 
-            let changes: Vec<Change> = if let Some(json_path) = changes_json {
+            // `expected_sha` stays `None` when --expected-sha256 is omitted: the client then
+            // reads the current sha256 from a fresh inspect just before applying.
+            let inputs: Vec<ChangeInput> = if let Some(json_path) = changes_json {
                 let raw = fs::read_to_string(&json_path).unwrap_or_else(|e| {
                     eprintln!("failed to read {}: {e}", json_path.display());
                     process::exit(1);
@@ -630,13 +636,12 @@ fn main() {
                 })
             } else {
                 let path = remote_file.unwrap_or_else(|| usage_and_exit(2));
-                let sha = expected_sha.unwrap_or_else(|| usage_and_exit(2));
                 if delete_action {
-                    vec![Change {
+                    vec![ChangeInput {
                         path,
                         action: ChangeAction::Delete,
                         content_base64: None,
-                        expected_sha256: sha,
+                        expected_sha256: expected_sha,
                     }]
                 } else {
                     let cfile = content_file.unwrap_or_else(|| usage_and_exit(2));
@@ -644,16 +649,23 @@ fn main() {
                         eprintln!("failed to read {}: {e}", cfile.display());
                         process::exit(1);
                     });
-                    vec![Change {
+                    vec![ChangeInput {
                         path,
                         action: ChangeAction::Write,
                         content_base64: Some(BASE64.encode(bytes)),
-                        expected_sha256: sha,
+                        expected_sha256: expected_sha,
                     }]
                 }
             };
 
             let profile = profile_or_exit(&host, &common);
+            let changes: Vec<Change> = match resolve_changes(&profile, resource, inputs) {
+                Ok(c) => c,
+                Err(e) => {
+                    print_result(common.text, "apply", Err(e));
+                    unreachable!("print_result exits on Err");
+                }
+            };
             let summary =
                 apply_transaction_with(&profile, resource, changes, timeout, overrides, &opts);
             if common.text {

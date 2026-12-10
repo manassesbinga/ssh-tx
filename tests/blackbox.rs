@@ -9,6 +9,7 @@ struct TempBlackboxEnv {
     root: PathBuf,
     fake_ssh: PathBuf,
     trace_file: PathBuf,
+    stdin_log: PathBuf,
     hosts_file: PathBuf,
     content_file: PathBuf,
 }
@@ -62,6 +63,7 @@ impl TempBlackboxEnv {
         assert!(status.success(), "compiling fake_ssh harness failed");
 
         Self {
+            stdin_log: root.join("ssh_stdin.log"),
             root,
             fake_ssh,
             trace_file,
@@ -76,6 +78,7 @@ impl TempBlackboxEnv {
             .env("SSH_TX_SSH_BIN", &self.fake_ssh)
             .env("FAKE_SSH_TRACE", &self.trace_file)
             .env("FAKE_SSH_SCENARIO", scenario)
+            .env("FAKE_SSH_STDIN_LOG", &self.stdin_log)
             .output()
             .expect("spawn ssh-tx binary")
     }
@@ -120,6 +123,11 @@ fn main() {
     }
     let mut stdin_buf = String::new();
     let _ = io::stdin().read_to_string(&mut stdin_buf);
+    if let Ok(log) = env::var("FAKE_SSH_STDIN_LOG") {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log) {
+            let _ = write!(f, "{}", stdin_buf);
+        }
+    }
     let op = extract_json_str(&stdin_buf, "op");
     let tx_id = extract_json_str(&stdin_buf, "tx_id");
     let scenario = env::var("FAKE_SSH_SCENARIO").unwrap_or_else(|_| "happy".into());
@@ -238,6 +246,53 @@ fn bb_01_to_bb_08_cli_binary_flows() {
     assert!(traces[1].contains("ControlMaster=no"));
     assert!(traces[1].contains("ControlPath=none"));
     assert!(traces[1].contains("ConnectTimeout=8"));
+
+    // BB03b: --expected-sha256 omitted -> inspect first, then apply with the sha it reported
+    // (existing file) or null (file the host does not list).
+    for (remote, expected) in [
+        (
+            "/etc/ssh/sshd_config",
+            format!("\"expected_sha256\":\"{}\"", "a".repeat(64)),
+        ),
+        (
+            "/etc/ssh/sshd_config.d/99-new.conf",
+            "\"expected_sha256\":null".to_string(),
+        ),
+    ] {
+        let _ = fs::remove_file(&env.trace_file);
+        let _ = fs::remove_file(&env.stdin_log);
+        let auto = env.run_cli(
+            &[
+                "apply",
+                "lab",
+                "--hosts-file",
+                hosts,
+                "--file",
+                remote,
+                "--content-file",
+                content,
+                "--timeout",
+                "30",
+            ],
+            "happy",
+        );
+        assert!(
+            auto.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&auto.stderr)
+        );
+        assert_eq!(
+            env.read_traces().len(),
+            3,
+            "auto sha = 1 inspect + 1 apply + 1 Canary"
+        );
+        let stdin_log = fs::read_to_string(&env.stdin_log).unwrap();
+        let apply_line = stdin_log
+            .lines()
+            .find(|l| l.contains("\"op\":\"apply\""))
+            .expect("apply request sent");
+        assert!(apply_line.contains(&expected), "{apply_line}");
+    }
 
     // BB04: validation_fail -> exit 1, ROLLED_BACK, only 1 SSH invocation (no Canary attempted).
     let _ = fs::remove_file(&env.trace_file);
@@ -511,6 +566,17 @@ fn bb_09_and_bb_10_mcp_stdio_and_cli_measurements() {
     assert_eq!(
         m_port["result"]["structuredContent"]["ssh_access_verified"],
         json!(true)
+    );
+
+    // BB09c: expected_sha256 is optional in MCP (resolved by an inspect before the apply).
+    let m_auto = mcp_rpc(
+        &mut stdin,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"ssh_tx_apply_sshd","arguments":{"host":"lab","timeout_seconds":30,"changes":[{"path":"/etc/ssh/sshd_config","action":"write","content_base64":"TG9naW5HcmFjZVRpbWUgMzAK"}]}}}"#,
+    );
+    assert_eq!(
+        m_auto["result"]["structuredContent"]["state"],
+        json!("COMMITTED")
     );
 
     // BB10A: 100 real stdio JSON-RPC ping round-trips measurement.

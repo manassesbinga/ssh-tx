@@ -1,10 +1,30 @@
 use crate::protocol::{
-    Change, Resource, DEFAULT_AUDIT_LIMIT, DEFAULT_TIMEOUT_SECONDS, MAX_AUDIT_LIMIT, MAX_CHANGES,
+    Resource, DEFAULT_AUDIT_LIMIT, DEFAULT_TIMEOUT_SECONDS, MAX_AUDIT_LIMIT, MAX_CHANGES,
     MAX_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS,
 };
 use crate::ssh_client::{
-    apply_transaction_with, audit_log, inspect_resource, ApplyOptions, CanaryOverrides, HostProfile,
+    apply_transaction_with, audit_log, inspect_resource, resolve_changes, ApplyOptions,
+    CanaryOverrides, ChangeInput, HostProfile,
 };
+
+/// Fills missing `expected_sha256` values, then applies.
+fn resolve_and_apply(
+    id: Value,
+    profile: &HostProfile,
+    resource: Resource,
+    inputs: Vec<ChangeInput>,
+    timeout: u64,
+    overrides: CanaryOverrides,
+    opts: &ApplyOptions,
+) -> JsonRpcResponse {
+    let changes = match resolve_changes(profile, resource, inputs) {
+        Ok(c) => c,
+        Err(err) => return tool_json_result(id, json!({ "ok": false, "error": err }), true),
+    };
+    let summary = apply_transaction_with(profile, resource, changes, timeout, overrides, opts);
+    let is_err = summary.error.is_some();
+    tool_json_result(id, json!(summary), is_err)
+}
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -110,6 +130,7 @@ pub fn handle_mcp_line(line: &str, hosts: &HashMap<String, HostProfile>) -> Opti
 
 fn tools_list_payload() -> Value {
     let dry_run = json!({ "type": "boolean", "default": false, "description": "Validate only (paths, sha256 preconditions, staged syntax check, lockout lint, diff). Nothing is changed. Recommended before every real apply." });
+    let sha_field = json!({ "type": ["string", "null"], "description": "Optional. sha256 of the file you based this change on (from ssh_tx_inspect), or null if the file must not exist. Omit it and the current sha256 is read just before applying; pass it to also catch edits made since you inspected." });
     let wait = json!({ "type": "boolean", "default": false, "description": "If the Canary fails, keep polling until the server watchdog has rolled back, and report the final state (blocks up to timeout_seconds + 45s)." });
     json!({
         "tools": [
@@ -146,12 +167,12 @@ fn tools_list_payload() -> Value {
                             "items": {
                                 "type": "object",
                                 "additionalProperties": false,
-                                "required": ["path", "action", "expected_sha256"],
+                                "required": ["path", "action"],
                                 "properties": {
                                     "path": { "type": "string" },
                                     "action": { "type": "string", "enum": ["write", "delete"] },
                                     "content_base64": { "type": "string" },
-                                    "expected_sha256": { "type": ["string", "null"] }
+                                    "expected_sha256": sha_field.clone()
                                 }
                             }
                         }
@@ -191,12 +212,12 @@ fn tools_list_payload() -> Value {
                             "items": {
                                 "type": "object",
                                 "additionalProperties": false,
-                                "required": ["path", "action", "expected_sha256"],
+                                "required": ["path", "action"],
                                 "properties": {
                                     "path": { "type": "string" },
                                     "action": { "type": "string", "enum": ["write", "delete"] },
                                     "content_base64": { "type": "string" },
-                                    "expected_sha256": { "type": ["string", "null"] }
+                                    "expected_sha256": sha_field.clone()
                                 }
                             }
                         }
@@ -223,12 +244,12 @@ fn tools_list_payload() -> Value {
                             "items": {
                                 "type": "object",
                                 "additionalProperties": false,
-                                "required": ["path", "action", "content_base64", "expected_sha256"],
+                                "required": ["path", "action", "content_base64"],
                                 "properties": {
                                     "path": { "type": "string" },
                                     "action": { "type": "string", "enum": ["write"] },
                                     "content_base64": { "type": "string" },
-                                    "expected_sha256": { "type": ["string", "null"] }
+                                    "expected_sha256": sha_field.clone()
                                 }
                             }
                         }
@@ -243,7 +264,7 @@ fn parse_apply_common(
     id: &Value,
     args: &Value,
     hosts: &HashMap<String, HostProfile>,
-) -> Result<(HostProfile, Vec<Change>, u64), JsonRpcResponse> {
+) -> Result<(HostProfile, Vec<ChangeInput>, u64), JsonRpcResponse> {
     let Some(host) = args.get("host").and_then(|v| v.as_str()) else {
         return Err(tool_text_error(
             id.clone(),
@@ -257,7 +278,7 @@ fn parse_apply_common(
         ));
     };
     let changes_val = args.get("changes").cloned().unwrap_or(Value::Null);
-    let changes: Vec<Change> = match serde_json::from_value(changes_val) {
+    let changes: Vec<ChangeInput> = match serde_json::from_value(changes_val) {
         Ok(c) => c,
         Err(e) => {
             return Err(tool_text_error(
@@ -434,16 +455,15 @@ fn dispatch_tool_call(
                 Ok(parsed) => parsed,
                 Err(err_resp) => return err_resp,
             };
-            let summary = apply_transaction_with(
+            resolve_and_apply(
+                id,
                 &profile,
                 Resource::Firewall,
                 changes,
                 timeout,
                 CanaryOverrides::default(),
                 &opts,
-            );
-            let is_err = summary.error.is_some();
-            tool_json_result(id, json!(summary), is_err)
+            )
         }
         "ssh_tx_apply_sshd" => {
             if let Some(err) = reject_unknown_args(
@@ -480,16 +500,15 @@ fn dispatch_tool_call(
                 port: verify_port,
                 identity_file: None,
             };
-            let summary = apply_transaction_with(
+            resolve_and_apply(
+                id,
                 &profile,
                 Resource::Sshd,
                 changes,
                 timeout,
                 overrides,
                 &opts,
-            );
-            let is_err = summary.error.is_some();
-            tool_json_result(id, json!(summary), is_err)
+            )
         }
         "ssh_tx_apply_authorized_keys" => {
             if let Some(err) = reject_unknown_args(
@@ -526,16 +545,15 @@ fn dispatch_tool_call(
                 port: None,
                 identity_file: verify_identity,
             };
-            let summary = apply_transaction_with(
+            resolve_and_apply(
+                id,
                 &profile,
                 Resource::AuthorizedKeys,
                 changes,
                 timeout,
                 overrides,
                 &opts,
-            );
-            let is_err = summary.error.is_some();
-            tool_json_result(id, json!(summary), is_err)
+            )
         }
         _ => JsonRpcResponse {
             jsonrpc: "2.0",

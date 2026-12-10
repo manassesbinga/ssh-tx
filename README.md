@@ -38,7 +38,7 @@ e.g. editing `/etc/nftables.conf` while ufw or firewalld is active.
 
 ## How a transaction works
 
-1. **Precondition**: you send the file's current sha256 (`null` for a new file); a concurrent edit makes the apply fail instead of being overwritten.
+1. **Precondition**: every change carries the file's expected sha256 (`null` for a new file); a concurrent edit makes the apply fail instead of being overwritten. Leave `--expected-sha256` out and the client reads it with an `inspect` just before applying; pass it yourself (from an earlier `inspect`) to also catch edits made since you last looked.
 2. **Snapshot**: the guardian stores the old files (and, for nftables, the live ruleset) with fsync.
 3. **Apply + validate**: write, run the validator, reload; any failure rolls back immediately.
 4. **Watchdog**: a `CLOCK_MONOTONIC` timer (15–120 s) is armed *on the server*.
@@ -69,6 +69,20 @@ Every apply, dry-run, commit, rollback and recovery is appended to a JSONL **aud
 ---
 
 ## Install the server
+
+**One command** (Debian/Ubuntu, RHEL/Fedora/Rocky/Alma, or any systemd Linux via the static
+tarball). Pass the public key of the client that will drive transactions:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/manassesbinga/ssh-tx/main/deploy/get.sh \
+  | sudo sh -s -- --key "$(cat ~/.ssh/sshtx_ed25519.pub)"
+```
+
+Run that `$(cat ...)` part on your client, or paste the key line itself. The script verifies
+the download against the release's `SHA256SUMS.txt`, installs it, authorizes the key and
+prints the `known_hosts` line and `hosts.json` entry to paste on the client. It never touches
+your sshd or firewall configuration. Options: `--version vX.Y.Z`, `--format deb|rpm|tar`,
+`--key-file <path>`. Prefer to read it first? `curl -fsSLO .../deploy/get.sh`, then `sudo sh get.sh --key ...`.
 
 **Packages (v0.4)** — Debian/Ubuntu and RHEL/Fedora/Rocky/Alma, from the
 [releases page](https://github.com/manassesbinga/ssh-tx/releases):
@@ -133,25 +147,24 @@ ssh-tx inspect prod-eu --resource firewall               # detected backend + fi
 ssh-tx inspect prod-eu --resource authorized-keys --user sshtx
 
 # Firewall: dry run first, then apply with a 30 s watchdog
-SHA=$(ssh-tx inspect prod-eu --resource firewall | jq -r '.data.files[] | select(.path=="/etc/nftables.conf") | .sha256')
 ssh-tx apply prod-eu --resource firewall --file /etc/nftables.conf \
-  --content-file ./nftables.conf --expected-sha256 "$SHA" --dry-run
+  --content-file ./nftables.conf --dry-run
 ssh-tx apply prod-eu --resource firewall --file /etc/nftables.conf \
-  --content-file ./nftables.conf --expected-sha256 "$SHA" --timeout 30
+  --content-file ./nftables.conf --timeout 30
 
 # sshd drop-in; --wait blocks until the watchdog has resolved a failed Canary
 ssh-tx apply prod-eu --file /etc/ssh/sshd_config.d/99-hardening.conf \
-  --content-file ./99-hardening.conf --expected-sha256 null --timeout 30 --wait
+  --content-file ./99-hardening.conf --timeout 30 --wait
 
 # Port change with the Canary on the new port
 ssh-tx apply prod-eu --file /etc/ssh/sshd_config.d/99-port.conf \
-  --content-file ./99-port.conf --expected-sha256 null --verify-port 2222
+  --content-file ./99-port.conf --verify-port 2222
 
 # Key rotation, verified with the new key
 ssh-tx apply prod-eu --resource authorized-keys --file /home/sshtx/.ssh/authorized_keys \
-  --content-file ./authorized_keys_v2 --expected-sha256 <sha> --verify-identity ~/.ssh/sshtx_v2
+  --content-file ./authorized_keys_v2 --verify-identity ~/.ssh/sshtx_v2
 
-ssh-tx apply prod-eu --file /etc/ssh/sshd_config.d/99-hardening.conf --delete --expected-sha256 <sha>
+ssh-tx apply prod-eu --file /etc/ssh/sshd_config.d/99-hardening.conf --delete
 ssh-tx apply prod-eu --changes-json ./changes.json       # up to 16 files atomically
 ssh-tx audit prod-eu --limit 20                          # who changed what, and what happened
 ssh-tx status prod-eu <tx_id>
@@ -193,7 +206,8 @@ sudo systemctl start ssh-tx-guardian
 | `ssh_tx_apply_authorized_keys` | Transactional key change (optional `verify_identity`) |
 
 Every apply tool takes `changes[]`, `timeout_seconds` (15–120), `dry_run` and
-`wait_for_rollback`. Applies from MCP are tagged `initiator: "mcp"` in the audit log, so you
+`wait_for_rollback`. `expected_sha256` in each change is optional (read just before the apply
+when omitted). Applies from MCP are tagged `initiator: "mcp"` in the audit log, so you
 can tell agent changes from human ones. An agent can be wrong; it cannot lock you out.
 
 ---
