@@ -7,7 +7,11 @@
 # Downloads the latest release (or --version vX.Y.Z), checks it against SHA256SUMS.txt,
 # installs the .deb / .rpm (or the static tarball elsewhere), authorizes the client key and
 # prints the hosts.json / known_hosts lines to paste on the client.
-# It never touches your sshd configuration or firewall rules.
+#
+#   curl -fsSL .../deploy/get.sh | sudo sh -s -- --uninstall [--purge]
+#
+# removes it again (deb, rpm or tarball install). Neither direction ever touches your sshd
+# configuration or firewall rules.
 set -eu
 
 REPO="manassesbinga/ssh-tx"
@@ -15,11 +19,19 @@ VERSION=""
 KEY=""
 KEY_FILE=""
 FORMAT=""
+UNINSTALL=0
+PURGE=0
+FORCE=0
 
 usage() {
   cat <<'EOF'
 Usage: get.sh [--key "<public key line>" | --key-file <path>] [--version vX.Y.Z]
               [--format deb|rpm|tar]
+       get.sh --uninstall [--purge] [--force]
+         --uninstall  stop the guardian and remove binaries and units; keeps the audit
+                      log, state and the sshtx user
+         --purge      also delete /var/lib/ssh-tx (audit log) and the sshtx user
+         --force      remove even while a transaction is still open
 EOF
   exit "${1:-2}"
 }
@@ -30,10 +42,19 @@ while [ $# -gt 0 ]; do
     --key-file) [ $# -ge 2 ] || usage; KEY_FILE="$2"; shift 2 ;;
     --version) [ $# -ge 2 ] || usage; VERSION="$2"; shift 2 ;;
     --format) [ $# -ge 2 ] || usage; FORMAT="$2"; shift 2 ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --purge) PURGE=1; shift ;;
+    --force) FORCE=1; shift ;;
     -h|--help) usage 0 ;;
     *) echo "unknown argument: $1" >&2; usage ;;
   esac
 done
+if [ "$UNINSTALL" = 0 ] && { [ "$PURGE" = 1 ] || [ "$FORCE" = 1 ]; }; then
+  echo "--purge and --force only go with --uninstall" >&2; usage
+fi
+if [ "$UNINSTALL" = 1 ] && [ -n "$KEY$KEY_FILE$VERSION$FORMAT" ]; then
+  echo "--uninstall takes no install options" >&2; usage
+fi
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then C_OK='\033[1;36m'; C_ERR='\033[1;31m'; C_END='\033[0m'
 else C_OK=''; C_ERR=''; C_END=''; fi
@@ -43,6 +64,66 @@ die() { printf "${C_ERR}error:${C_END} %s\n" "$*" >&2; exit 1; }
 case "$FORMAT" in ""|deb|rpm|tar) ;; *) die "--format must be deb, rpm or tar" ;; esac
 
 [ "$(id -u)" -eq 0 ] || die "run as root (pipe into: sudo sh -s -- ...)"
+
+# ---------------------------------------------------------------------------
+# Uninstall
+# ---------------------------------------------------------------------------
+if [ "$UNINSTALL" = 1 ]; then
+  STATE=/var/lib/ssh-tx
+  if [ -e "$STATE/active.tx" ] && [ "$FORCE" != 1 ]; then
+    die "a transaction is still open ($STATE/active.tx). Wait for it to commit or roll back (ssh-tx status), or resolve it with: ssh-tx-guardian --resolve-recovery. Use --force to remove anyway."
+  fi
+
+  if command -v dpkg >/dev/null 2>&1 && dpkg -s ssh-tx >/dev/null 2>&1; then
+    HOW=deb
+  elif command -v rpm >/dev/null 2>&1 && rpm -q ssh-tx >/dev/null 2>&1; then
+    HOW=rpm
+  elif [ -e /usr/local/bin/ssh-tx-guardian ] || [ -e /etc/systemd/system/ssh-tx-guardian.service ]; then
+    HOW=tar
+  else
+    HOW=none
+  fi
+  say "removing ssh-tx (installed as: $HOW)"
+
+  case "$HOW" in
+    deb)
+      if [ "$PURGE" = 1 ]; then DEBIAN_FRONTEND=noninteractive apt-get purge -y -q ssh-tx
+      else DEBIAN_FRONTEND=noninteractive apt-get remove -y -q ssh-tx; fi ;;
+    rpm)
+      if command -v dnf >/dev/null 2>&1; then dnf remove -y -q ssh-tx
+      else yum remove -y -q ssh-tx; fi ;;
+    tar)
+      systemctl disable --now ssh-tx-guardian.service >/dev/null 2>&1 || true
+      systemctl disable ssh-tx-recover.service >/dev/null 2>&1 || true
+      rm -f /etc/systemd/system/ssh-tx-guardian.service /etc/systemd/system/ssh-tx-recover.service \
+        /usr/local/bin/ssh-tx /usr/local/bin/ssh-tx-bridge /usr/local/bin/ssh-tx-guardian
+      systemctl daemon-reload || true ;;
+  esac
+  rm -rf /run/ssh-tx
+
+  if [ "$PURGE" = 1 ]; then
+    rm -rf "$STATE"
+    if id -u sshtx >/dev/null 2>&1; then
+      # Leftover sshtx sessions (bridge, systemd --user) keep userdel from working.
+      pkill -u sshtx >/dev/null 2>&1 || true
+      i=0
+      while pgrep -u sshtx >/dev/null 2>&1 && [ $i -lt 10 ]; do sleep 0.5; i=$((i + 1)); done
+      pkill -KILL -u sshtx >/dev/null 2>&1 || true
+      sleep 0.5
+      userdel sshtx >/dev/null 2>&1 || true
+    fi
+    rm -rf /home/sshtx
+    if id -u sshtx >/dev/null 2>&1; then
+      die "could not delete the sshtx user (still in use?): run 'userdel sshtx' once its processes are gone"
+    fi
+    say "purged: audit log, transaction state and the sshtx user are gone"
+  else
+    say "removed. Kept: audit log and state in $STATE, the sshtx user and its keys (use --purge to delete them)"
+  fi
+  echo "Your sshd configuration and firewall rules were not touched."
+  exit 0
+fi
+
 [ "$(uname -s)" = "Linux" ] || die "the ssh-tx server runs on Linux only"
 [ -d /run/systemd/system ] || die "systemd is required (the watchdog and boot recovery are systemd units)"
 command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ] || die "OpenSSH server (sshd) is not installed"
@@ -119,6 +200,9 @@ case "$FORMAT" in
   tar)
     tar -C "$WORK" -xzf "$WORK/$ASSET"
     DIR="$WORK/${ASSET%.tar.gz}"
+    # Released install-server.sh (<= v0.4.0) assumes /usr/local/bin exists; minimal images
+    # (or a removed .deb) may not have it.
+    install -d -m 0755 -o root -g root /usr/local/bin
     bash "$DIR/deploy/install-server.sh" "$DIR"
     install -m 0755 -o root -g root "$DIR/ssh-tx" /usr/local/bin/ssh-tx ;;
 esac

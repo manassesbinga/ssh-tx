@@ -84,6 +84,19 @@ prints the `known_hosts` line and `hosts.json` entry to paste on the client. It 
 your sshd or firewall configuration. Options: `--version vX.Y.Z`, `--format deb|rpm|tar`,
 `--key-file <path>`. Prefer to read it first? `curl -fsSLO .../deploy/get.sh`, then `sudo sh get.sh --key ...`.
 
+**Uninstall**, whichever way it was installed (deb, rpm or tarball):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/manassesbinga/ssh-tx/main/deploy/get.sh \
+  | sudo sh -s -- --uninstall            # keeps the audit log, state and the sshtx user
+curl -fsSL https://raw.githubusercontent.com/manassesbinga/ssh-tx/main/deploy/get.sh \
+  | sudo sh -s -- --uninstall --purge    # also deletes /var/lib/ssh-tx and the sshtx user
+```
+
+It refuses while a transaction is still open (stopping the guardian would leave an unverified
+change with no watchdog); wait for it, or pass `--force`. Changes that were already committed
+stay in place: your sshd configuration and firewall rules are never touched.
+
 **Packages (v0.4)** — Debian/Ubuntu and RHEL/Fedora/Rocky/Alma, from the
 [releases page](https://github.com/manassesbinga/ssh-tx/releases):
 

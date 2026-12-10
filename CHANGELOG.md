@@ -11,7 +11,14 @@
 - **One-command server install**: `deploy/get.sh` picks the `.deb`, `.rpm` or static tarball
   for the host, verifies it against `SHA256SUMS.txt`, authorizes the client key (`--key` /
   `--key-file`) and prints the `known_hosts` line and `hosts.json` entry for the client.
+- **One-command uninstall**: `get.sh --uninstall [--purge] [--force]` removes a deb, rpm or
+  tarball install. It refuses while a transaction is open, keeps the audit log and the `sshtx`
+  user unless `--purge`, and never touches sshd or firewall configuration.
 - `hosts.json`: `~/` in `known_hosts_file` and `identity_file` is expanded.
+
+### Fixed
+- `install-server.sh` (and `get.sh --format tar`) failed on hosts without `/usr/local/bin`,
+  e.g. after removing the `.deb`; the directory is now created.
 
 ## v0.4.0 — 2026-12-10
 

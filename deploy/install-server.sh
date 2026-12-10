@@ -26,6 +26,7 @@ if [[ -n "${PUBKEY_FILE}" && -f "${PUBKEY_FILE}" ]]; then
   fi
 fi
 
+install -d -m 0755 -o root -g root /usr/local/bin
 install -m 0755 -o root -g root "${BIN_DIR}/ssh-tx-bridge" /usr/local/bin/ssh-tx-bridge
 install -m 0755 -o root -g root "${BIN_DIR}/ssh-tx-guardian" /usr/local/bin/ssh-tx-guardian
 
