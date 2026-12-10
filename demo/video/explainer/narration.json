@@ -1,0 +1,42 @@
+{
+  "voice_id": "cjVigY5qzO86Huf0OWal",
+  "voice_name": "Eric - Smooth, Trustworthy",
+  "model_id": "eleven_multilingual_v2",
+  "scenes": [
+    {
+      "id": "s1_hook",
+      "visual": "anim:hook",
+      "text": "You change one line in your firewall. You press enter. And your SSH session freezes. No error. No prompt. Just silence, and a server you can no longer reach."
+    },
+    {
+      "id": "s2_problem",
+      "visual": "anim:problem",
+      "text": "It happens with one typo. Port twenty-two instead of twenty-three. A hardening guide copied too fast. And now, more and more often, it's an AI agent making the change, and it's never nervous about pressing enter."
+    },
+    {
+      "id": "s3_how",
+      "visual": "anim:how",
+      "text": "ssh-tx turns every change into a transaction. First, the server takes a snapshot of the current files, and of the firewall rules loaded in memory. Then it applies and validates the change, and starts a watchdog timer, on the server itself. Finally, the client opens a brand new SSH connection: the canary. Only if that login works does it send commit."
+    },
+    {
+      "id": "s4_rollback",
+      "visual": "anim:rollback",
+      "text": "If the canary can't get in, nothing gets committed. The timer runs out, and the server restores the snapshot on its own. Even if your laptop crashed, or the network died."
+    },
+    {
+      "id": "s5_demo",
+      "visual": "clip:02-firewall-typo-en.mp4",
+      "text": "Here it is on a real server. The dry run already warns that this rule blocks the SSH port. We apply it anyway. The canary is blocked, and fifteen seconds later the server puts back the old file and the old ruleset. SSH is open again. A correct rule commits normally, and every step lands in the audit log."
+    },
+    {
+      "id": "s6_agent",
+      "visual": "clip:03-ai-agent-en.mp4",
+      "text": "And this is an AI agent using ssh-tx through MCP. It makes the same mistake, the server rolls it back, the agent reads the result, fixes the rule, and commits. The agent was wrong. You were never locked out."
+    },
+    {
+      "id": "s7_cta",
+      "visual": "anim:cta",
+      "text": "ssh-tx works with sshd, nftables, ufw and firewalld. It's a single static binary, open source, with packages for Debian and RHEL. Find it on GitHub: ssh-tx."
+    }
+  ]
+}

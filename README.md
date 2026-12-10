@@ -5,9 +5,14 @@ Every change is a transaction: the server applies it, a fresh *Canary* SSH login
 succeed, and if it doesn't, the server itself restores the previous state. It works the same
 whether the change comes from you, a script, or an AI agent (built-in MCP server).
 
+[![Watch the 2-minute explainer: how ssh-tx works, with a real demo](docs/videos/ssh-tx-explainer-en-thumbnail.png)](docs/videos/ssh-tx-explainer-en.mp4)
+
+**▶ [Watch the 2-minute explainer](docs/videos/ssh-tx-explainer-en.mp4)** (narrated, animated, real demo) ·
+[vertical cut for phones](docs/videos/ssh-tx-explainer-en-vertical.mp4)
+
 ![A firewall rule that blocks SSH is applied and the server rolls it back by itself](docs/videos/02-firewall-typo-en.gif)
 
-| Video | English | Português |
+| Short demo | English | Português |
 | :--- | :--- | :--- |
 | One wrong sshd line | [MP4](docs/videos/01-ssh-lockout-en.mp4) · [GIF](docs/videos/01-ssh-lockout-en.gif) | [MP4](docs/videos/01-ssh-lockout-pt.mp4) · [GIF](docs/videos/01-ssh-lockout-pt.gif) |
 | Firewall typo: 22 instead of 23 | [MP4](docs/videos/02-firewall-typo-en.mp4) · [GIF](docs/videos/02-firewall-typo-en.gif) | [MP4](docs/videos/02-firewall-typo-pt.mp4) · [GIF](docs/videos/02-firewall-typo-pt.gif) |
